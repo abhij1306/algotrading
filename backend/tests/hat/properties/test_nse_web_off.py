@@ -314,3 +314,134 @@ def test_a_failed_stateless_call_initializes_again() -> None:
             pass
     assert answered >= 18
     assert 1 <= transport.pool_size("nse-bhavcopy") <= 4
+
+
+@pytest.mark.parametrize("failure", ["network", "rpc_error"])
+def test_any_failed_stateless_call_initializes_again(failure: str) -> None:
+    """A stateless call that fails without an HTTP error (the network, or a 200 answer that is
+    a JSON-RPC error) also makes the next call initialize again."""
+    stateless = Stateless()
+    broken = {"on": False}
+
+    def post(url: str, **k: Any) -> Replicas.Response:  # noqa: ANN401 - the fixture's kwargs
+        if broken["on"] and k["json"].get("method") == "tools/call":
+            broken["on"] = False
+            if failure == "network":
+                raise ConnectionError("reset")
+            body = {"jsonrpc": "2.0", "id": k["json"]["id"], "error": {"code": -32000}}
+            return Replicas.Response(200, _text(body))
+        return stateless.post(url, **k)
+
+    transport = HttpTransport({"nse-bhavcopy": "http://fixture.invalid"}, post=post)
+    assert transport.call("nse-bhavcopy", "get_stock_history", {}) == {"ok": True}
+    broken["on"] = True
+    with pytest.raises(McpTransportError):
+        transport.call("nse-bhavcopy", "get_stock_history", {})
+    assert not transport.is_stateless("nse-bhavcopy")
+    assert transport.call("nse-bhavcopy", "get_stock_history", {}) == {"ok": True}
+    assert stateless.methods.count("initialize") == 2
+
+
+MUHURAT = date(2026, 11, 8)  # a Sunday session the MCP carries no row of
+FRI, MON, TUE = date(2026, 11, 6), date(2026, 11, 9), date(2026, 11, 10)
+
+
+def test_a_session_with_no_row_while_a_later_one_is_whole_is_absent() -> None:
+    """Harm: a session the MCP never carries holds every later session's bars up for good; or a
+    session the MCP has not loaded yet (no later one either) is given up as absent."""
+    assert mcp_bars.absent(MUHURAT, {FRI: 2950, MON: 2940}, 2950)
+    assert mcp_bars.absent(MUHURAT, {MON: 2940, TUE: 10}, 2950)  # one later session is enough
+    assert not mcp_bars.absent(MUHURAT, {MUHURAT: 5, MON: 2940}, 2950)  # some rows: not whole
+    assert not mcp_bars.absent(MUHURAT, {FRI: 2950}, 2950)  # nothing later: not loaded yet
+    assert not mcp_bars.absent(MUHURAT, {MON: 100}, 2950)  # the later one is partial too
+
+
+def test_a_session_built_from_a_handed_file_is_never_the_comparison_base() -> None:
+    """The stocks missing on a day are judged against the latest session the MCP answered: a
+    session from a handed file (no MCP row) would make every stock look lost."""
+    answered = {FRI, MON}
+    assert mcp_bars.comparison_day([FRI, MUHURAT], MON, answered) == FRI
+    assert mcp_bars.comparison_day([FRI, MUHURAT, MON], TUE, answered) == MON
+    assert mcp_bars.comparison_day([MUHURAT], MON, answered) is None
+
+
+def test_the_fetch_reaches_two_stored_sessions_back() -> None:
+    stored = {date(2026, 11, 5), FRI}
+    assert mcp_bars.window_start(MON, stored) == date(2026, 11, 5)
+    assert mcp_bars.window_start(MON, set()) == MON
+
+
+def test_a_hole_too_old_for_one_window_is_manual_and_a_long_stop_still_refused() -> None:
+    """A hole the MCP cannot reach any more is left to the owner's file, the newer sessions
+    asked for; a long run of new sessions is still the archive tools' (history_cli)."""
+    stored = {date(2026, 6, 4), date(2026, 6, 5), date(2026, 12, 11), date(2026, 12, 14)}
+    late, first = mcp_bars.split_late([date(2026, 6, 8), date(2026, 12, 15)], stored)
+    assert late == [date(2026, 6, 8)]
+    assert first == date(2026, 12, 11)  # the two stored sessions before 2026-12-15
+    near = {date(2026, 11, 5), FRI, date(2026, 12, 14)}
+    assert mcp_bars.split_late([MUHURAT, date(2026, 12, 15)], near) == ([], date(2026, 11, 5))
+    with pytest.raises(ValueError, match="mcp_span_too_long"):
+        mcp_bars.split_late([date(2026, 6, 8), date(2026, 12, 15)], {date(2026, 6, 5)})
+
+
+def test_a_handed_bhavcopy_is_named_and_read_as_the_archive_build_reads_it() -> None:
+    """The file the owner downloads for the Muhurat session parses through the archive build's
+    parser (UDiFF on a Sunday too)."""
+    from hat_bhav_support import render_udiff
+
+    from app.hat.data.bhavcopy import BhavRow, parse_bhavcopy
+    from app.hat.data.update import hand
+
+    wanted = hand.bhavcopy(MUHURAT)
+    assert wanted.name == "BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv.zip"
+    assert wanted.url == (
+        "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv.zip"
+    )
+    d = Decimal
+    row = BhavRow(
+        MUHURAT,
+        "INE002A01018",
+        "EQ",
+        "RELIANCE",
+        d(1321),
+        d(1326),
+        d(1319),
+        d(1324),
+        d(1320),
+        9,
+        d(12000),
+    )
+    parsed = parse_bhavcopy(MUHURAT, render_udiff(MUHURAT, [row], other_series=2))
+    assert [(r.isin, r.close, r.prev_close) for r in parsed.rows] == [
+        ("INE002A01018", d(1324), d(1320))
+    ]
+    assert parsed.skipped_series == 2
+
+
+def test_a_symbol_whose_call_failed_is_asked_once_more() -> None:
+    """Harm: one random MCP failure in some 3,000 calls holds every session's bars up."""
+    from app.hat.data.mcp_client import CODE_NO_DATA, CODE_TRANSPORT, McpError
+
+    class Flaky:
+        def __init__(self, fails: dict[str, int]) -> None:
+            self.fails, self.asked = fails, []
+
+        def stock_history(self, symbol: str, _end: date, _months: int) -> list[dict]:
+            self.asked.append(symbol)
+            if symbol == "GONE":
+                raise McpError(CODE_NO_DATA, attempts=1)
+            if self.fails.get(symbol, 0) > 0:
+                self.fails[symbol] -= 1
+                raise McpError(CODE_TRANSPORT, attempts=4)
+            return [{"date": MON.isoformat(), "symbol": symbol}]
+
+        def map_calls(self, work: list) -> list:
+            return [w() for w in work]
+
+    client = Flaky({"SAMHI": 1, "DOWN": 9})
+    got = mcp_bars.fetch_history(client, ["DOWN", "GONE", "RELIANCE", "SAMHI"], FRI, MON)  # type: ignore[arg-type]
+    assert got.answers["SAMHI"] == [{"date": MON.isoformat(), "symbol": "SAMHI"}]
+    assert got.answers["GONE"] == []
+    assert got.failed == ["DOWN"]
+    assert client.asked.count("RELIANCE") == 1
+    assert client.asked.count("DOWN") == mcp_bars.ROUNDS

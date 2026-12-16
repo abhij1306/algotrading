@@ -301,3 +301,30 @@ def test_the_tri_step_asks_for_every_day_since_the_last_stored_one() -> None:
     assert tri_since(THU, FRI) == FRI - TRI_LOOKBACK  # never less than the look-back
     assert tri_since(None, FRI) == FRI - TRI_LOOKBACK
     assert tri_since(FRI - TRI_LOOKBACK - timedelta(days=1), FRI) == FRI - TRI_LOOKBACK
+
+
+def test_bars_are_missing_from_a_hole_on_and_complete_only_up_to_it() -> None:
+    """A session the MCP lacks is a hole between stored days. Harm: the bars step reading only
+    the last stored day calls a hole up to date, and the steps after it run past the session."""
+    days = [date(2026, 11, d) for d in (5, 6, 8, 9, 10)]
+    hole = {date(2026, 11, d) for d in (5, 6, 9)}
+    through = date(2026, 11, 10)
+    assert plan.missing_sessions(days, hole, through) == [date(2026, 11, 8), through]
+    assert plan.complete_through(days, hole, through) == date(2026, 11, 6)
+    assert plan.complete_through(days, set(days), through) == through
+    assert plan.missing_sessions(days, set(), through) == [through]
+    assert plan.complete_through(days, set(), through) is None
+
+
+def test_the_bars_manual_detail_names_the_bhavcopy_file_and_the_import_command() -> None:
+    from app.hat.data.update import hand
+    from app.hat.data.update.steps import bars_note
+
+    muhurat = date(2026, 11, 8)
+    note = bars_note([muhurat], {date(2026, 11, 6), date(2026, 12, 15)})
+    text = hand.manual("bars", [hand.bhavcopy(muhurat)], note)
+    assert text.startswith(
+        "no bhavcopy MCP row for 2026-11-08, bars stored through 2026-12-15: download"
+        " https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv.zip"
+    )
+    assert text.endswith("--only bars --file BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv.zip")

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from ..bhavcopy import archive_name, archive_url
 from ..index_history import (
     HISTORY_URL,
     NIFTY_500,
@@ -60,6 +61,12 @@ NIFTY500_LIST = HandFile(
     "ind_nifty500list.csv", "https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv"
 )
 NIFTY_PRESS = "https://www.niftyindices.com/press-release"
+
+
+def bhavcopy(day: date) -> HandFile:
+    """NSE's CM bhavcopy of `day`, under the name the archive build keeps it (`raw/`): the bars
+    of a session the bhavcopy MCP does not carry (`mcp_bars`)."""
+    return HandFile(archive_name(day), archive_url(day))
 
 
 def pr_archive(day: date) -> HandFile:
