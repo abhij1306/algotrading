@@ -547,8 +547,9 @@ no other fill (`impact_fills_widened` in that check's summary).
 **data.universe_rule**: a rule universe's rule (`TOP_TRADED_<N>`, `decisions.md`).
 **identity.engine_commit** is the checkout's HEAD only when the code runs from that checkout's
 top level; a tree exported with `git archive` records its own commit (`backend/ENGINE_COMMIT`,
-written by `export-subst`), a copied tree null. The rotation keys `industry_relative` and
-`wide_book` are in the configs only when set.
+written by `export-subst`), a copied tree null. The rotation keys `industry_relative`,
+`wide_book` and `lowvol_blend` are in the configs only when set; under `lowvol_blend` the scores
+recorded are the blended ones.
 
 ---
 

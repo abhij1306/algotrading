@@ -37,6 +37,12 @@ whose industry is unknown keeps its raw score, which sits on another scale, so i
 its own, `decisions.md`), and `wide_book` widens one rebalance's `top_n` and `buffer_rank` while
 its breadth checks fire on the decision close (`wide_fires`, `widened`).
 
+One more, off unless set: `lowvol_blend` ranks each name on (1 - weight) z(its score) + weight
+z(-volatility), both across the names scored that night, the score the one the rules rank on
+(after `industry_relative`), the volatility the sample deviation of its daily total returns over
+the rule's sessions (`volatilities`, `lowvol_blend`, in `ranking`). The blend is the score the
+ranking carries, so it is the one every book records for the night.
+
 Every rotation order trades at 09:20, never at the open: its price is `engine/fill_0920.py`'s.
 """
 
@@ -58,6 +64,7 @@ from .regime_gate import RULES
 from .strategy.config import (
     InverseBeta,
     Liquidity,
+    LowVolBlend,
     RegimeRule,
     Rotation,
     ScaleDown,
@@ -164,8 +171,11 @@ def rebalance_night(sessions: Sequence[date], cadence: str, offset: int = 0) -> 
 
 def window_rows(rotation: Rotation) -> int:
     """The rows of closes `scores` reads, ending on the decision session: the longest lookback
-    and the rows a close may be carried over from before it."""
-    return max(rotation.long_sessions, rotation.vol_sessions) + 1 + FFILL_SESSIONS
+    and the rows a close may be carried over from before it (the low-volatility blend's
+    sessions count among the lookbacks)."""
+    blend = rotation.lowvol_blend
+    longest = max(rotation.long_sessions, rotation.vol_sessions, blend.sessions if blend else 0)
+    return longest + 1 + FFILL_SESSIONS
 
 
 def _ffill(closes: np.ndarray, limit: int) -> np.ndarray:
@@ -260,6 +270,32 @@ def scores(closes: np.ndarray, rotation: Rotation) -> np.ndarray:
         return _single(closes, rotation)
     short, long_ = riskadj_parts(closes, rotation)
     return 0.5 * zscores(short) + 0.5 * zscores(long_)
+
+
+def volatilities(closes: np.ndarray, sessions: int) -> np.ndarray:
+    """Each column's sample deviation of its daily simple returns over the last `sessions`
+    sessions of `closes` (total-return closes, NaN without a bar, the decision session last),
+    not annualised and not forward-filled: a return beside a missing bar is left out, and a name
+    with fewer than two returns is NaN."""
+    window = _tail(closes, sessions + 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        returns = window[1:] / window[:-1] - 1
+    out = np.full(closes.shape[1], np.nan)
+    enough = np.sum(np.isfinite(returns), axis=0) >= 2
+    if enough.any():
+        out[enough] = np.nanstd(returns[:, enough], axis=0, ddof=1)
+    return out
+
+
+def lowvol_blend(values: np.ndarray, vol: np.ndarray, rule: LowVolBlend) -> np.ndarray:
+    """(1 - weight) z(`values`) + weight z(-`vol`), each z-score across the names `values`
+    scores (a NaN value is not scored, and its volatility counts for no one); NaN where either
+    part is NaN. With weight 1 the score only says who is scored: its z-score is not read, so
+    scores without spread still rank on volatility."""
+    low = zscores(np.where(np.isfinite(values), -vol, np.nan))
+    if rule.weight == 1:
+        return low
+    return (1 - rule.weight) * zscores(values) + rule.weight * low
 
 
 def ranked(names: Sequence[str], values: np.ndarray) -> list[tuple[str, float]]:
@@ -441,7 +477,8 @@ def ranking(
     """`passers` (the members passing the universe stage on the decision close; `closes` their
     total-return window, a column each) less the factor-pending names, scored and ranked; with
     the rules' `industry_relative` each score less its `industry`'s median that night
-    (`industry_relative`)."""
+    (`industry_relative`), then with `lowvol_blend` blended with low volatility
+    (`lowvol_blend`)."""
     columns = [n for n, name in enumerate(passers) if name not in pending]
     names = [passers[n] for n in columns]
     values = scores(closes[:, columns], rules) if names else np.empty(0)
@@ -449,6 +486,9 @@ def ranking(
         if industry is None:
             raise ValueError("rotation_industry_unknown")  # the rule needs the classification
         values = industry_relative(names, values, industry)
+    if rules.lowvol_blend is not None and names:
+        blend = rules.lowvol_blend
+        values = lowvol_blend(values, volatilities(closes[:, columns], blend.sessions), blend)
     return tuple(ranked(names, values))
 
 

@@ -274,14 +274,17 @@ def _without_offset(run: Mapping[str, Any]) -> str:
 
 
 def same_but_offset(runs: Sequence[Mapping[str, Any]]) -> None:
-    """Refuse (`ValueError`) runs that are not an offset sweep: none, or differing in more than
-    their rotation's `offset_sessions`."""
+    """Refuse (`ValueError`) runs that are not an offset sweep: none, differing in more than
+    their rotation's `offset_sessions`, or read from different data (`data_snapshot_id`), so a
+    data revision is never reported as an offset effect."""
     if not runs:
         raise ValueError("offsets_without_runs")
     if not all(_rotation(r) for r in runs):
         raise ValueError("offsets_without_rotation")
     if len({_without_offset(r) for r in runs}) > 1:
         raise ValueError("offsets_differ_elsewhere")
+    if len({(r.get("data") or {}).get("data_snapshot_id") for r in runs}) > 1:
+        raise ValueError("offsets_data_differs")
 
 
 def year_drawdowns(series: Sequence[tuple[str, float]]) -> dict[int, float]:
