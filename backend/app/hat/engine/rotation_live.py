@@ -5,10 +5,11 @@ calls. Each step works in the caller's open transaction, never commits and takes
 first.
 
 - **The night** (`plan_night`, from the nightly scan): on a rebalance close
-  (`rotation.is_rebalance` of the night and the next session) the members of the next session
-  passing the universe stage that night are scored on their total-return closes and ranked
-  (`rotation.ranking`); the ranking and the regime gate are recorded as `rotation.planned` for
-  the next session, once per (bot, trade date).
+  (`rotation.is_rebalance` of the night and the next session; with `offset_sessions` the night
+  that many sessions after it on the session calendar, `rebalance_night`) the members of the
+  next session passing the universe stage that night are scored on their total-return closes
+  and ranked (`rotation.ranking`); the ranking and the regime gate are recorded as
+  `rotation.planned` for the next session, once per (bot, trade date).
 - **The open** (`rebalance`, the `rotation.rebalance` job): the target list is selected from that
   ranking with the hold buffer (`rotation.targets`), a name the live price says cannot be bought
   now passed over as the backtest passes over one it cannot buy at the open; the order diff to an
@@ -72,6 +73,7 @@ from sqlalchemy.orm import Session
 from ..configs.records import Bot, StrategyVersion
 from ..configs.unit import configs_of
 from ..costs import DEFAULT_COST_MODEL, DEFAULT_SLIPPAGE_BPS, BacktestFills, load_cost_schedule
+from ..data.calendar import session_calendar
 from ..data.live import PRICE_STALE, PRICE_UNKNOWN
 from ..errors import HatError
 from ..events import record, recorded_for
@@ -207,6 +209,20 @@ def _planned_event(session: Session, bot_id: uuid.UUID, trade_date: date) -> Hat
     return None
 
 
+def rebalance_night(session: Session, rules: Rotation, night: date, trade_date: date) -> bool:
+    """Whether `night` decides a rebalance traded at `trade_date`'s open
+    (`rotation.rebalance_night`): with `offset_sessions` on the session calendar's trading days
+    before `night`, none without the calendar (fails closed: no rebalance)."""
+    before: list[date] = []
+    if rules.offset_sessions:
+        calendar = session_calendar(session)
+        trading = () if calendar is None else calendar.trading_days()
+        before = [day for day in trading if day < night][-rules.offset_sessions :]
+    return rotation.rebalance_night(
+        [*before, night, trade_date], rules.rebalance, rules.offset_sessions
+    )
+
+
 def plan_night(
     session: Session, bot_id: uuid.UUID, inputs: ScanInputs, trade_date: date, now: datetime
 ) -> bool:
@@ -229,7 +245,7 @@ def plan_night(
     if rules.fundamentals is not None:  # backtest only: never traded live
         logger.warning("rotation bot %s: %s", bot_id, FUNDAMENTALS_NOT_LIVE)
         return False
-    if not rotation.is_rebalance(night, trade_date, rules.rebalance):
+    if not rebalance_night(session, rules, night, trade_date):
         return _plan_scale_down(session, bot, rules, inputs, trade_date, now)
     if _planned_event(session, bot_id, trade_date) is not None:
         return False

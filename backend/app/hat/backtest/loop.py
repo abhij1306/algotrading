@@ -1154,11 +1154,14 @@ class _Run:
             overlay.fund(day, funded, -self._free_cash())
 
     def _rebalances(self, rules: Rotation, book: RotationBook, prev: date, day: date) -> bool:
-        """Whether `book` rebalances on `prev`'s close for `day`: its period's rebalance close
-        (`rotation.is_rebalance`), or with `tranches` its tranche's close of the period
-        (`rotation.tranche_due`)."""
+        """Whether `book` rebalances on `prev`'s close for `day`: its period's rebalance close, or
+        the close `offset_sessions` after it (`rotation.rebalance_night` on the run's sessions), or
+        with `tranches` its tranche's close of the period (`rotation.tranche_due`)."""
         if rules.tranches is None:
-            return rotation.is_rebalance(prev, day, rules.rebalance)
+            n = self.index[prev]
+            first = max(0, n - rules.offset_sessions)
+            sessions = (*self.days[first : n + 1], day)
+            return rotation.rebalance_night(sessions, rules.rebalance, rules.offset_sessions)
         since = self.since_close[rules.rebalance][self.index[prev]]
         return rotation.tranche_due(since, rules.tranches) == book.tranche
 

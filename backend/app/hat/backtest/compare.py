@@ -1,7 +1,7 @@
 """Compare runs side by side (docs/backtests/process.md):
 
     python -m app.hat.backtest.compare <run_id> [<run_id> ...] [--criteria NOTES]
-    python -m app.hat.backtest.compare --sweep <sweep_id> [--criteria NOTES]
+    python -m app.hat.backtest.compare --sweep <sweep_id> [--criteria NOTES] [--offsets]
 
 prints one Markdown table row per run, read from its folder only: label, change and base, whether
 the change bound, how many knobs it changed against its base (`5b`: a declared bundle of five;
@@ -14,6 +14,13 @@ strategy's notes, their `hat-criteria` block) a second table gives each run's cr
 fail, as the review computes them (`criteria.in_sample_rows`, the DSR and PBO at the family
 today; a hold-out run's in-sample rows are its validated run's, beside its own hold-out rows),
 and the family's own trials against the budget.
+
+With `--offsets` the runs must differ only in their rotation's `offset_sessions` (the resolved
+config without it, the period and the universe alike; refused otherwise), and a third table
+summarises them so a candidate is judged on the median offset, not on the period's close
+alone: the min, median and max over the runs, and the offset-0 run's value, of the CAGR, the
+max drawdown, and per calendar year the return and the in-year drawdown (`by_year`) over the
+benchmark's (`year_drawdowns` of `equity.csv`'s `benchmark_tri`).
 """
 
 from __future__ import annotations
@@ -21,6 +28,8 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
+import statistics
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -37,12 +46,17 @@ __all__ = [
     "criteria_rows",
     "criteria_table",
     "max_invested",
+    "offset_of",
+    "offset_table",
     "policy_versions",
     "row_of",
+    "same_but_offset",
     "table",
+    "year_drawdowns",
 ]
 
 HOLD_OUT = "hold_out"
+OFFSET = "offset_sessions"  # the rotation's rebalance offset (`strategy.config.Rotation`)
 
 # (header, block, field) of each column after the run id
 COLUMNS: tuple[tuple[str, str, str], ...] = (
@@ -209,10 +223,16 @@ def _criteria(root: Path, runs: Sequence[Mapping[str, Any]], c: crit.Criteria) -
 
 
 def compare(
-    root: Path, run_ids: Sequence[str], sweep_id: str | None, c: crit.Criteria | None = None
+    root: Path,
+    run_ids: Sequence[str],
+    sweep_id: str | None,
+    c: crit.Criteria | None = None,
+    *,
+    offsets: bool = False,
 ) -> str:
-    """The table of the named runs, or of a sweep's runs oldest first, and with criteria `c`
-    their criteria table."""
+    """The table of the named runs, or of a sweep's runs oldest first, with criteria `c` their
+    criteria table, and with `offsets` their offset summary (`offset_table`; `ValueError` when
+    they differ in more than the offset)."""
     if sweep_id is not None:
         runs = [
             r
@@ -227,7 +247,131 @@ def compare(
         audit = folder.read_doc(root, run_id, "audit")
         invested = max_invested(folder.read_csv(root, run_id, "equity"))
         rows.append(row_of(r, audit, policy_versions(root, r), invested))
-    return table(rows) + ("" if c is None else "\n" + _criteria(root, runs, c))
+    summary = "" if not offsets else "\n" + _offsets(root, runs)
+    return table(rows) + ("" if c is None else "\n" + _criteria(root, runs, c)) + summary
+
+
+def _rotation(run: Mapping[str, Any]) -> Mapping[str, Any]:
+    resolved = (run.get("config") or {}).get("resolved") or {}
+    return (resolved.get("strategy") or {}).get("rotation") or {}
+
+
+def offset_of(run: Mapping[str, Any]) -> int:
+    """The run's rotation `offset_sessions` from its resolved config (absent: 0)."""
+    return int(_rotation(run).get(OFFSET) or 0)
+
+
+def _without_offset(run: Mapping[str, Any]) -> str:
+    """What must match across an offset sweep: the resolved config without the rotation's
+    offset, the period and the universe, as canonical JSON."""
+    resolved = dict((run.get("config") or {}).get("resolved") or {})
+    strategy = dict(resolved.get("strategy") or {})
+    strategy["rotation"] = {k: v for k, v in _rotation(run).items() if k != OFFSET}
+    resolved["strategy"] = strategy
+    data = run.get("data") or {}
+    period = [data.get(k) for k in ("period_start", "period_end", "universe")]
+    return json.dumps([resolved, period], sort_keys=True, default=str)
+
+
+def same_but_offset(runs: Sequence[Mapping[str, Any]]) -> None:
+    """Refuse (`ValueError`) runs that are not an offset sweep: none, or differing in more than
+    their rotation's `offset_sessions`."""
+    if not runs:
+        raise ValueError("offsets_without_runs")
+    if not all(_rotation(r) for r in runs):
+        raise ValueError("offsets_without_rotation")
+    if len({_without_offset(r) for r in runs}) > 1:
+        raise ValueError("offsets_differ_elsewhere")
+
+
+def year_drawdowns(series: Sequence[tuple[str, float]]) -> dict[int, float]:
+    """Per calendar year of `series` ((ISO date, value), oldest first), its deepest fall in
+    percent from a peak that starts at the year before's last value (the first year's at its
+    first value), as `by_year`'s `max_dd_pct` reads equity."""
+    out: dict[int, float] = {}
+    if not series:
+        return out
+    peak = last = series[0][1]
+    for day, value in series:
+        year = int(day[:4])
+        if year not in out:
+            out[year] = 0.0
+            peak = last  # the year starts at the year before's last value
+        peak = max(peak, value)
+        if peak > 0:
+            out[year] = max(out[year], (1 - value / peak) * 100)
+        last = value
+    return out
+
+
+def _series(equity: str | None, column: str) -> list[tuple[str, float]]:
+    if equity is None:
+        return []
+    return [
+        (row["date"], float(v))
+        for row in csv.DictReader(io.StringIO(equity))
+        if (v := row.get(column)) not in (None, "")
+    ]
+
+
+def _offset_cells(values: Mapping[int, float | None]) -> list[str]:
+    found = [v for v in values.values() if v is not None]
+    if not found:
+        return ["-"] * 4
+    return [
+        _cell(min(found)),
+        _cell(statistics.median(found)),
+        _cell(max(found)),
+        _cell(values.get(0)),
+    ]
+
+
+def offset_table(runs: Sequence[tuple[int, Mapping[str, Any], str | None]]) -> str:
+    """The Markdown table of an offset sweep's runs, each (its offset, its `run.json`, its
+    `equity.csv` text): per metric the min, median and max over the runs and the offset-0 run's
+    value (`-` without one): the CAGR and max drawdown, and per calendar year the return and the
+    in-year drawdown (`by_year`) over the benchmark's (`year_drawdowns` of `benchmark_tri`)."""
+    metrics: dict[str, dict[int, float | None]] = {"CAGR%": {}, "maxDD%": {}}
+    years: dict[int, dict[str, dict[int, float | None]]] = {}
+    for offset, run, equity in runs:
+        m = run.get("metrics") or {}
+        metrics["CAGR%"][offset] = m.get("cagr_pct")
+        metrics["maxDD%"][offset] = m.get("max_dd_pct")
+        bench = year_drawdowns(_series(equity, "benchmark_tri"))
+        for row in (run.get("breakdowns") or {}).get("by_year") or []:
+            year = int(row["year"])
+            cells = years.setdefault(year, {"ret%": {}, "DD/bench": {}})
+            cells["ret%"][offset] = row.get("return_pct")
+            dd, bench_dd = row.get("max_dd_pct"), bench.get(year)
+            cells["DD/bench"][offset] = dd / bench_dd if dd is not None and bench_dd else None
+    for year in sorted(years):
+        for name, values in years[year].items():
+            metrics[f"{year} {name}"] = values
+    offsets = sorted(offset for offset, _, _ in runs)
+    lines = [
+        f"offsets: {', '.join(str(o) for o in offsets)} ({len(offsets)} runs)",
+        "",
+        "| metric | min | median | max | offset 0 |",
+        "|---|---|---|---|---|",
+    ]
+    lines += [
+        "| " + " | ".join([name, *_offset_cells(values)]) + " |" for name, values in metrics.items()
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _offsets(root: Path, runs: Sequence[Mapping[str, Any]]) -> str:
+    same_but_offset(runs)
+    return offset_table(
+        [
+            (
+                offset_of(r),
+                r,
+                folder.read_csv(root, str((r.get("identity") or {}).get("run_id")), "equity"),
+            )
+            for r in runs
+        ]
+    )
 
 
 def _version_in(root: Path, run_id: object) -> object:
@@ -256,6 +400,7 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - the co
     parser.add_argument("run_ids", nargs="*")
     parser.add_argument("--sweep", default=None)
     parser.add_argument("--criteria", type=argparse.FileType("r", encoding="utf-8"), default=None)
+    parser.add_argument("--offsets", action="store_true")
     args = parser.parse_args(argv)
     if not args.run_ids and args.sweep is None:
         parser.error("name run ids or --sweep")
@@ -267,7 +412,14 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - the co
             except ValueError as exc:
                 sys.stderr.write(f"compare refused: {exc}\n")
                 return 2
-    sys.stdout.write(compare(operator_settings().data_root, args.run_ids, args.sweep, c))
+    try:
+        out = compare(
+            operator_settings().data_root, args.run_ids, args.sweep, c, offsets=args.offsets
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"compare refused: {exc}\n")
+        return 2
+    sys.stdout.write(out)
     return 0
 
 
