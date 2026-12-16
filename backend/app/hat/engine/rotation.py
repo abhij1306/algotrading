@@ -2,8 +2,9 @@
 the backtest and a live sleeve read the same ones: the rebalance calendar, the cross-sectional
 score, the selection with its hold buffer and the order diff to equal target weights.
 
-A rebalance is decided on the close of its session (`is_rebalance`) and traded at the next
-session's open. The score reads each name's total-return closes over a window ending on the
+A rebalance is decided on the close of its session (`is_rebalance`), or with the rules'
+`offset_sessions` on the close that many sessions after it (`rebalance_night`), and traded at the
+next session's open. The score reads each name's total-return closes over a window ending on the
 decision session, forward-filled over at most `FFILL_SESSIONS` sessions without a bar
 (`scores`); `riskadj` is a cross-sectional z-score (`zscores`) over the names scored that night,
 so a name's score depends on the others'. `select` keeps a holding while it ranks within the
@@ -99,6 +100,7 @@ __all__ = [
     "plan",
     "ranked",
     "ranking",
+    "rebalance_night",
     "riskadj_parts",
     "sale_reason",
     "scale_down_fires",
@@ -147,6 +149,17 @@ def is_rebalance(night: date, next_session: date, cadence: str) -> bool:
     if cadence == "weekly":
         return night.isocalendar()[:2] != next_session.isocalendar()[:2]
     raise ValueError("unknown_rebalance")
+
+
+def rebalance_night(sessions: Sequence[date], cadence: str, offset: int = 0) -> bool:
+    """Whether the night `sessions[-2]` decides a rebalance traded at the next session
+    `sessions[-1]` (consecutive sessions, oldest first): it is `offset` sessions after a rebalance
+    close of `cadence` (`is_rebalance`; 0: the close itself), whatever closes fall between, so a
+    period still rebalances once when its offset reaches past the next close. False when
+    `sessions` holds fewer than `offset + 2` sessions."""
+    if offset < 0 or len(sessions) < offset + 2:
+        return False
+    return is_rebalance(sessions[-2 - offset], sessions[-1 - offset], cadence)
 
 
 def window_rows(rotation: Rotation) -> int:

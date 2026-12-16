@@ -513,8 +513,7 @@ known gap `overlap_funding_not_live`.
 **Rotation drawdown rules.** A rotation with `rotation.scale_down` adds the exit reason
 `rotation_scale_down` (a mid-period trim) and `rebalances.csv` `trim` rows with that reason and
 the firing close as `decision_date` (a trim that cannot fill has `qty` 0 and its block). The two
-keys (`max_per_industry` with `unknown_industry`, `scale_down`) are in `config.json`
-`strategy_config` and run.json `config.resolved.strategy` only when set, so a run without them
+keys (`max_per_industry` with `unknown_industry`, `scale_down`) are in `config.json` `strategy_config` and run.json `config.resolved.strategy` only when set, so a run without them
 keeps its hashes.
 
 ## v1.7 changes
@@ -527,8 +526,8 @@ the `impact_bps` convention (`fills`, `cost` in rupees over the fills at the sli
 `max_bps`). The run's evidence keeps the same counts.
 
 **Rotation options** (`decisions.md`, "Rotation engine options"): the keys `liquidity`,
-`score_skip`, `inverse_beta`, `tranches` and `refuse_near_limit` are in `config.json`
-`strategy_config` and run.json `config.resolved.strategy` only when set; the impact convention
+`score_skip`, `inverse_beta`, `tranches`, `offset_sessions` and `refuse_near_limit` are in
+`config.json` `strategy_config` and run.json `config.resolved.strategy` only when set; the impact convention
 is in the conventions (`impact`: `rule`, `coef_bps`, `max_bps`) and the knobs (`impact_bps`) only
 when set, so runs without them keep their digests. New `rebalances.csv` blocks
 `near_upper_limit` and `near_lower_limit`; with `inverse_beta` a row's `target_value` is its own

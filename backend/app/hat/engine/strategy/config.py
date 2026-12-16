@@ -671,16 +671,19 @@ class Rotation(Model):
     off) is the relative liquidity floor (`Liquidity`); `score_skip` ends both of `riskadj`'s
     returns `skip_sessions` before the decision close (its volatility still ends on it);
     `inverse_beta` (unset: equal weights) weights the targets by 1 / beta (`InverseBeta`);
-    `tranches` (unset: one book) staggers the rebalance (`Tranches`); `refuse_near_limit` refuses
-    a buy at or within one tick of the day's upper price band and holds a sale at or within one
-    tick of its lower one (`engine.rotation.near_limit`); `industry_relative` ranks each name on
-    its score less the median score of its industry that night (`engine.rotation.
-    industry_relative`); `wide_book` (unset: off) holds more names while a breadth rule is off
-    (`WideBook`); `fundamentals` (unset: off) screens the passers on point-in-time quality and
-    value (`Fundamentals`). All of these are left out of the canonical form at their defaults,
-    so stored configs keep their hash."""
+    `offset_sessions` (0: the rebalance close itself) decides each rebalance that many sessions
+    after its period's rebalance close instead (`engine.rotation.rebalance_night`; not with
+    `tranches`); `tranches` (unset: one book) staggers the rebalance (`Tranches`);
+    `refuse_near_limit` refuses a buy at or within one tick of the day's upper price band and
+    holds a sale at or within one tick of its lower one (`engine.rotation.near_limit`);
+    `industry_relative` ranks each name on its score less the median score of its industry that
+    night (`engine.rotation.industry_relative`); `wide_book` (unset: off) holds more names while
+    a breadth rule is off (`WideBook`); `fundamentals` (unset: off) screens the passers on
+    point-in-time quality and value (`Fundamentals`). All of these are left out of the canonical
+    form at their defaults, so stored configs keep their hash."""
 
     rebalance: Literal["month_end", "fortnight", "weekly"] = "month_end"
+    offset_sessions: int = Field(default=0, ge=0, le=20, exclude_if=lambda v: not v)
     score: Literal["riskadj", "r12_1", "r6", "hi52"] = "riskadj"
     short_sessions: int = Field(default=126, ge=5, le=504)
     long_sessions: int = Field(default=252, ge=5, le=504)
@@ -721,6 +724,8 @@ class Rotation(Model):
         ):
             raise ValueError("score_skip_needs_riskadj_and_short_above_skip")
         if self.tranches is not None:
+            if self.offset_sessions:
+                raise ValueError("tranches_with_offset")
             if self.scale_down is not None:
                 raise ValueError("tranches_with_scale_down")
             reach = (self.tranches.count - 1) * self.tranches.offset_sessions

@@ -28,6 +28,7 @@ from app.hat.engine.rotation import (
     plan,
     ranked,
     ranking,
+    rebalance_night,
     sale_reason,
     scores,
     select,
@@ -60,6 +61,48 @@ def test_weekly_rebalances_on_the_last_session_of_an_iso_week() -> None:
     assert not is_rebalance(date(2024, 6, 12), date(2024, 6, 13), "weekly")
     with pytest.raises(ValueError, match="unknown_rebalance"):
         is_rebalance(date(2024, 6, 12), date(2024, 6, 13), "daily")
+
+
+def _weekdays(first: date, count: int) -> list[date]:
+    days = (date.fromordinal(first.toordinal() + n) for n in range(count * 2))
+    return [d for d in days if d.weekday() < 5][:count]
+
+
+def test_offset_zero_is_the_rebalance_close_itself() -> None:
+    days = _weekdays(date(2024, 1, 1), 60)
+    for n in range(1, len(days)):
+        assert rebalance_night(days[: n + 1], "month_end") == is_rebalance(
+            days[n - 1], days[n], "month_end"
+        )
+
+
+def test_an_offset_decides_that_many_sessions_after_each_close() -> None:
+    days = _weekdays(date(2024, 1, 1), 130)
+    for offset in (1, 5, 20, 25):  # 25 sessions reach past the next close
+        nights = [
+            days[n - 1]
+            for n in range(1, len(days))
+            if rebalance_night(days[: n + 1], "month_end", offset)
+        ]
+        closes = [
+            days[n] for n in range(len(days) - 1) if is_rebalance(days[n], days[n + 1], "month_end")
+        ]
+        # one night per close, `offset` sessions on it
+        assert nights == [
+            days[days.index(c) + offset] for c in closes if days.index(c) + offset + 1 < len(days)
+        ]
+
+
+def test_an_offset_without_the_sessions_before_decides_nothing() -> None:
+    assert not rebalance_night([date(2024, 1, 31), date(2024, 2, 1)], "month_end", 1)
+    assert rebalance_night([date(2024, 1, 31), date(2024, 2, 1), date(2024, 2, 2)], "month_end", 1)
+
+
+def test_offset_sessions_defaults_out_of_the_canonical_form_and_refuses_tranches() -> None:
+    assert "offset_sessions" not in Rotation().model_dump()
+    assert Rotation(offset_sessions=3).model_dump()["offset_sessions"] == 3
+    with pytest.raises(ValueError, match="tranches_with_offset"):
+        Rotation(offset_sessions=3, tranches={"count": 2, "offset_sessions": 5})
 
 
 def test_zscores_use_the_sample_deviation_and_skip_nan() -> None:

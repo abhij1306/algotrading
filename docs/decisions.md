@@ -347,6 +347,12 @@ rules they produce are in `invariants.md`; the numbers live in the code and the 
     on both; fewer than 20: beta 1), scaled to the share of the capital equal weights put in the
     same targets (all of it with `top_n`), so the book stays as invested as the equal-weight one.
     Live records the night's betas (to 4 places) with its plan.
+  - `offset_sessions: N` (0-20, default 0): the one book decides `N` sessions after each
+    period's rebalance close instead of on it (`rotation.rebalance_night`), counted on the run's
+    sessions in the backtest and on the session calendar live (no calendar: no rebalance); once
+    per close even when `N` reaches past the next close. Not with `tranches`, which already
+    staggers by offset. Month-end proved the luckiest of 21 offsets for c1, so a candidate is
+    judged on the median offset (`compare --offsets`).
   - `tranches: {count, offset_sessions}`: the book split into `count` equal sub-books, tranche k
     deciding `k x offset_sessions` sessions after its period's rebalance close (offsets must fit
     the shortest period: under 15 sessions monthly, 6 fortnightly, 3 weekly); not with

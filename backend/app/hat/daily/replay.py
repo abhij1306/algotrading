@@ -77,7 +77,7 @@ from ..engine.fill_0920 import fill_0920
 from ..engine.portfolio.universe import members_on
 from ..engine.positions import position_state
 from ..engine.regime_gate import regime_allows_longs
-from ..engine.rotation_live import night_ranking, rebalance_orders
+from ..engine.rotation_live import night_ranking, rebalance_night, rebalance_orders
 from ..engine.scan import ScanInputs, scan_bot, universe_passers
 from ..engine.snapshot import industry_lookup
 from ..engine.strategy.config import ExitRule, Rotation, StrategyConfig, parse_config
@@ -820,7 +820,7 @@ def live_side(
         mine = {str(m) for m in bot_universe_members(session, b.bot, day)}
         if b.config.rotation is not None:
             rotation_members |= {str(m) for m in bot_universe_members(session, b.bot, trade_date)}
-            if rotation.is_rebalance(day, trade_date, b.config.rotation.rebalance):
+            if rebalance_night(session, b.config.rotation, day, trade_date):
                 night = night_ranking(session, b.bot, b.config, inputs[index], trade_date)
                 if night is not None:
                     side.rotation[b.id] = rotation_night(
@@ -913,7 +913,9 @@ def backtest_side(
                 industry=lambda n, data=data: industry_on(data, n, trade_date),
             )
             gate_on = regime_allows_longs(b.config.regime, inputs.regime_closes, inputs.breadth)
-            if rotation.is_rebalance(day, trade_date, rules.rebalance):
+            at = view.index[day]
+            sessions = (*view.days[max(0, at - rules.offset_sessions) : at + 1], trade_date)
+            if rotation.rebalance_night(sessions, rules.rebalance, rules.offset_sessions):
                 side.rotation[b.id] = rotation_night(
                     b.config,
                     ranks,
