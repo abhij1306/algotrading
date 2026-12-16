@@ -120,7 +120,11 @@ class HttpTransport:
     about half of them). So each server keeps a pool of up to `MAX_SESSIONS` sessions (they end
     up on different replicas), a call tries them in turn and opens a new one only when every
     pooled session answered 404; a session that answers 404 `MAX_MISSES` times running is
-    dropped (its replica is gone). Never constructed by tests with a real network."""
+    dropped (its replica is gone). A server that answers `initialize` with no session id is
+    stateless (NSE's servers since December 2026): its calls carry no session header, any
+    replica answers them, and no pool is kept; a stateless call that fails makes the next call
+    initialize again, so a server that turns stateful again gets sessions. Never constructed by
+    tests with a real network."""
 
     def __init__(
         self,
@@ -137,6 +141,7 @@ class HttpTransport:
         self._ids = iter(range(1, 1 << 62))
         self._id_lock = threading.Lock()
         self._pools: dict[str, list[_McpSession]] = {server: [] for server in self._endpoints}
+        self._stateless: dict[str, _McpSession] = {}  # server -> its sessionless handshake
         self._misses: dict[str, int] = {}  # session id -> 404s running (under the server's lock)
         # one lock per server: a slow handshake with one server never holds up calls to the other
         self._session_locks = {server: threading.Lock() for server in self._endpoints}
@@ -147,7 +152,10 @@ class HttpTransport:
             raise McpConfigError
         params = {"name": tool, "arguments": dict(arguments)}
         with self._session_locks[server]:
+            stateless = self._stateless.get(server)
             pooled = list(self._pools[server])
+        if stateless is not None:
+            return self._call_stateless(server, url, params, stateless)
         for session in pooled:
             status, text = self._send(url, "tools/call", params, session)
             if status != HTTP_SESSION_LOST:
@@ -156,6 +164,8 @@ class HttpTransport:
             self._missed(server, session)
         for _try in range(NEW_SESSION_TRIES):
             session = self._open(server, url)
+            if session.stateless:
+                return self._call_stateless(server, url, params, session)
             status, text = self._send(url, "tools/call", params, session)
             if status != HTTP_SESSION_LOST:
                 self._hit(server, session)
@@ -163,10 +173,29 @@ class HttpTransport:
             self._missed(server, session)
         raise McpTransportError(CODE_TRANSPORT)
 
+    def _call_stateless(
+        self, server: str, url: str, params: Mapping[str, Any], session: _McpSession
+    ) -> object:
+        """One `tools/call` with no session header. A 404 is no lost session here: like any
+        failure it is a transport error, and the next call initializes again."""
+        status, text = self._send(url, "tools/call", params, session)
+        if status >= 400:
+            with self._session_locks[server]:
+                if self._stateless.get(server) is session:
+                    del self._stateless[server]
+        return _finish(status, text)
+
     def _open(self, server: str, url: str) -> _McpSession:
-        """A new session in the server's pool (the oldest dropped when it is full)."""
+        """A new session in the server's pool (the oldest dropped when it is full), or, for a
+        server that gave no session id, its stateless handshake in place of the pool."""
         opened = self._handshake(url)
         with self._session_locks[server]:
+            if opened.stateless:
+                self._stateless[server] = opened
+                for dropped in self._pools[server]:
+                    self._misses.pop(dropped.session_id, None)
+                self._pools[server].clear()
+                return opened
             pool = self._pools[server]
             pool.append(opened)
             while len(pool) > MAX_SESSIONS:
@@ -190,10 +219,15 @@ class HttpTransport:
         with self._session_locks[server]:
             return len(self._pools[server])
 
+    def is_stateless(self, server: str) -> bool:
+        with self._session_locks[server]:
+            return server in self._stateless
+
     def _handshake(self, url: str) -> _McpSession:
-        """Open and initialize a session. A 404 answering `initialize` means another replica
-        answered, so the handshake starts once more; any other failure, or a JSON-RPC error
-        answering `initialize`, is a transport error."""
+        """Open and initialize a session (stateless when the server gives no session id). A 404
+        answering `initialize` means another replica answered, so the handshake starts once
+        more; any other failure, or a JSON-RPC error answering `initialize`, is a transport
+        error."""
         for _try in range(HANDSHAKE_TRIES):
             session = self._try_handshake(url)
             if session is not None:
@@ -217,15 +251,17 @@ class HttpTransport:
         )
         if status == HTTP_SESSION_LOST:
             return None
-        session_id = _header(headers, "mcp-session-id")
-        if status >= 400 or not session_id:
+        if status >= 400:
             raise McpTransportError(CODE_TRANSPORT)
+        session_id = _header(headers, "mcp-session-id") or ""
         envelope = _decode_body(text)
         if not isinstance(envelope, dict) or not isinstance(envelope.get("result"), dict):
             raise McpTransportError(CODE_TRANSPORT)  # an error answer opens no session
         agreed = envelope["result"].get("protocolVersion")
         version = agreed if isinstance(agreed, str) and agreed else MCP_PROTOCOL_VERSION
         session = _McpSession(session_id, version)
+        if session.stateless:
+            return session  # no session to confirm: a stateless server keeps no client state
         # the notification may reach another replica (404): it is sent again until the one
         # holding the session takes it
         for _send in range(NOTIFY_TRIES):
@@ -285,10 +321,16 @@ def _finish(status: int, text: str) -> object:
 
 @dataclass(frozen=True)
 class _McpSession:
-    session_id: str
+    session_id: str  # empty: a stateless server, no session header
     protocol_version: str
 
+    @property
+    def stateless(self) -> bool:
+        return not self.session_id
+
     def headers(self) -> dict[str, str]:
+        if self.stateless:
+            return {"MCP-Protocol-Version": self.protocol_version}
         return {"Mcp-Session-Id": self.session_id, "MCP-Protocol-Version": self.protocol_version}
 
 
