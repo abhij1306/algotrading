@@ -122,9 +122,9 @@ class HttpTransport:
     pooled session answered 404; a session that answers 404 `MAX_MISSES` times running is
     dropped (its replica is gone). A server that answers `initialize` with no session id is
     stateless (NSE's servers since December 2026): its calls carry no session header, any
-    replica answers them, and no pool is kept; a stateless call that fails makes the next call
-    initialize again, so a server that turns stateful again gets sessions. Never constructed by
-    tests with a real network."""
+    replica answers them, and no pool is kept; a stateless call that fails in any way makes the
+    next call initialize again, so a server that turns stateful again gets sessions. Never
+    constructed by tests with a real network."""
 
     def __init__(
         self,
@@ -177,13 +177,16 @@ class HttpTransport:
         self, server: str, url: str, params: Mapping[str, Any], session: _McpSession
     ) -> object:
         """One `tools/call` with no session header. A 404 is no lost session here: like any
-        failure it is a transport error, and the next call initializes again."""
-        status, text = self._send(url, "tools/call", params, session)
-        if status >= 400:
+        failure (an HTTP error, a network failure, an answer that is a JSON-RPC error or no
+        tool result) it is a transport error, and the next call initializes again."""
+        try:
+            status, text = self._send(url, "tools/call", params, session)
+            return _finish(status, text)
+        except Exception:
             with self._session_locks[server]:
                 if self._stateless.get(server) is session:
                     del self._stateless[server]
-        return _finish(status, text)
+            raise
 
     def _open(self, server: str, url: str) -> _McpSession:
         """A new session in the server's pool (the oldest dropped when it is full), or, for a

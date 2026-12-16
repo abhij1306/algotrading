@@ -243,7 +243,7 @@ steps that read it are skipped.
 | Step | Does | Waits on |
 | --- | --- | --- |
 | `calendar` | weekly: `calendar.refresh`: NSE's holiday list into `hat_trading_calendar` (web off: the handed `holiday-master.json`) | |
-| `bars` | `history_cli --resume`: the bhavcopy days into `bars_daily_raw`, the index archive; web off: `mcp_bars`, the bhavcopy MCP's rows per symbol (universe: the last session's ISINs and Fyers' symbol master), kept as `raw/mcp_bhavcopy_<date>.json`, a session written only when whole: at least 90% of the last one's rows, and every stock of the session before present unless the MCP's history of it holds that session (no trade today) or Fyers no longer lists it (else unwritten, asked again next run) | |
+| `bars` | `history_cli --resume`: the bhavcopy days into `bars_daily_raw`, the index archive; web off: `mcp_bars`, the bhavcopy MCP's rows per symbol (universe: the last session's ISINs and Fyers' symbol master), kept as `raw/mcp_bhavcopy_<date>.json`, a session written only when whole: at least 90% of the last one's rows, and every stock of the session before present unless the MCP's history of it holds that session (no trade today) or Fyers no longer lists it (else unwritten, asked again next run). Fills every missing session after the first stored day, a hole too; its `last_good` is the last session before the first hole. A session the MCP does not carry (no row of it at all while a later session is whole, such as a Muhurat session; or a hole older than its three months) is `manual`, naming `BhavCopy_NSE_CM_0_0_0_<yyyymmdd>_F_0000.csv.zip`, and the later whole sessions are written; a handed bhavcopy file is read as the archive build reads it (kept under `raw/`, source `bhavcopy`) | |
 | `listing` | `listing.refresh`: the stocks of the instrument master from NSE's equity list (`EQUITY_L.csv`, handed when web off): an ISIN the bars registered is activated and named, renames and series moves are taken, a stock the list dropped is delisted, the Fyers symbols follow; funds and rights entitlements are left to `reference.weekly` | bars |
 | `ingest` | `ingest.nightly` per session on the stored bars: index levels (web off: the stored index file, else the MCP's snapshot), market breadth, NIFTY 500 TRI (web on), `ingest.completed` | bars |
 | `tri` | web off: the NIFTY 500 TRI of every bar day since the last stored one, from the handed niftyindices answers (kept under `raw_tri/`) | ingest |
@@ -273,7 +273,16 @@ then:
 scripts/hat_data_update.sh --only calendar --file holiday-master.json
 scripts/hat_data_update.sh --only ca --file PR301026.zip symbolchange.csv namechange.csv
 scripts/hat_data_update.sh --only membership --file ind_nifty500list.csv --as-of 2026-11-02
+scripts/hat_data_update.sh --only bars --file BhavCopy_NSE_CM_0_0_0_20261108_F_0000.csv.zip
 ```
+
+A session missing from the bars (a hole, `bars` `manual`) holds every step that reads the bars
+at the session before it: they are `waiting` while `bars` is manual, `ingest` (also when run
+alone) runs its sessions in order only up to the hole (an ingest past it would compare closes
+with the session before the hole), and `quality` and `ca` follow `ingest`. Once the file is in,
+`bars` writes the session and the next full run carries `ingest`, `quality`, `ca` and
+`features` (which recomputes the days whose windows read a newly added day) through the hole and
+the sessions stored after it.
 
 `--file` copies the files into the inbox (paths from where you stand); a dated file is moved to
 `admin/nse/used/<date>/` once its step read it. A snapshot (the NIFTY 500 list) needs

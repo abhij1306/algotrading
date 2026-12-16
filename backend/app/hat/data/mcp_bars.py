@@ -16,7 +16,17 @@ A session is written only whole: every symbol answered (rows or `mcp_no_data`), 
 ISIN, and the session has at least `MIN_SHARE` of the rows of the stored session before it (the
 MCP loads a session's bhavcopy in the evening; before that it has no row of it). The rows a
 session was built from are kept once under `raw/` (`raw_name`), so a rerun rebuilds from them and
-asks nothing. Exit 0 when every session asked for is stored, else 1.
+asks nothing.
+
+A session the MCP does not carry (a special session such as Muhurat trading: no row of it at all
+while the MCP has a whole later session) does not hold the later ones up: it is reported
+`manual`, naming NSE's bhavcopy file of the day, its address and the import command, and the
+later whole sessions are written. So is a hole older than the MCP's three months. A session
+whose bhavcopy file the owner handed into the inbox (`update/hand.py`, the archive build's name
+`BhavCopy_NSE_CM_0_0_0_YYYYMMDD_F_0000.csv.zip`) is built from that file instead, as the archive
+build does: kept under `raw/` by its name, `bhavcopy.parse_bhavcopy`, `to_bar_rows`, source
+`bhavcopy`. Exit 0 when every session asked for is stored, `EXIT_MANUAL` when the only ones left
+are `manual`, else 1.
 """
 
 from __future__ import annotations
@@ -26,18 +36,23 @@ import json
 import logging
 import math
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..money import MONEY_SCALE, exact
-from .bhavcopy import BhavRow, ParsedDay
+from .bhavcopy import BhavcopyError, BhavRow, ParsedDay, archive_name
 from .fyers_master import fyers_listings, master_refused
 from .identity import best_per_isin
 from .mcp_client import CODE_NO_DATA, McpClient, McpError, parse_data_date
 from .reference import EQUITY_SERIES, ISIN_RE
 from .rowcheck import Candidate, row_ok
-from .store import MAX_VOLUME
+from .store import MAX_VOLUME, DataStore
+
+if TYPE_CHECKING:
+    from .history_build import InstrumentCatalog
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +62,8 @@ MAX_MONTHS = 3  # `get_stock_history` answers up to three months a call
 # not loaded the whole bhavcopy of the day yet.
 MIN_SHARE = 0.9
 RAW_PREFIX = "mcp_bhavcopy_"
+ROUNDS = 2  # [A] rounds of `fetch_history`: one more for the symbols whose call failed
+EXIT_MANUAL = 4  # every session left needs NSE's file from the owner's hand (`manual`)
 
 
 def raw_name(day: date) -> str:
@@ -214,6 +231,50 @@ def whole(rows: int, before: int | None) -> bool:
     return rows > 0 and (before is None or rows >= MIN_SHARE * before)
 
 
+def absent(day: date, counts: Mapping[date, int], before: int | None) -> bool:
+    """Whether the MCP does not carry the session `day` (`manual`): it answered no row of it at
+    all (`counts`, the rows answered per day) while a later session's rows could be whole. A
+    session the MCP has not loaded yet has no later session either, so it is not absent."""
+    return counts.get(day, 0) == 0 and any(d > day and whole(n, before) for d, n in counts.items())
+
+
+def comparison_day(
+    candidates: Iterable[date], day: date, answered: Collection[date]
+) -> date | None:
+    """The session `unexplained` compares `day` with: the latest of `candidates` (the stored
+    sessions and those parsed in this run) before `day` that the MCP answered rows for, so a
+    session built from a handed file (which the MCP lacks) is passed over. None without one."""
+    return max((d for d in candidates if d < day and d in answered), default=None)
+
+
+def window_start(day: date, stored: Collection[date]) -> date:
+    """The first day a fetch for sessions from `day` asks for: the two stored sessions before it
+    (rows of the session before explain the day's gaps; the one before that stands in when the
+    MCP lacks it), else `day`."""
+    earlier = sorted(d for d in stored if d < day)[-2:]
+    return earlier[0] if earlier else day
+
+
+def split_late(fresh: Sequence[date], stored: Collection[date]) -> tuple[list[date], date | None]:
+    """The holes (sessions before the newest stored one) too old for one `get_stock_history`
+    window ending at the last fresh session, which are `manual`, and the window's first day
+    (None when nothing is left to ask). A span of new sessions too long for one window raises
+    ValueError (`months_for`: the archive tools fill a long stop)."""
+    newest = max(stored, default=None)
+    days, late = list(fresh), []
+    while days:
+        first = window_start(days[0], stored)
+        try:
+            months_for(first, days[-1])
+        except ValueError:
+            if newest is None or days[0] >= newest:
+                raise
+            late.append(days.pop(0))
+            continue
+        return late, first
+    return late, None
+
+
 # --- the fetch --------------------------------------------------------------------------------
 
 
@@ -225,7 +286,8 @@ class Fetched:
 
 def fetch_history(client: McpClient, symbols: Sequence[str], first: date, last: date) -> Fetched:
     """`get_stock_history` of each symbol over [first, last], up to four calls in flight (the
-    client's limit). `mcp_no_data` is a symbol with no row there; any other error fails it."""
+    client's limit). `mcp_no_data` is a symbol with no row there; any other error fails it, and
+    the failed symbols are asked again, `ROUNDS` rounds in all."""
     months = months_for(first, last)
 
     def one(symbol: str) -> tuple[str, list[dict] | None]:
@@ -234,12 +296,16 @@ def fetch_history(client: McpClient, symbols: Sequence[str], first: date, last: 
         except McpError as exc:
             return symbol, ([] if exc.code == CODE_NO_DATA else None)
 
-    out = Fetched()
-    for symbol, rows in client.map_calls([(lambda s=s: one(s)) for s in symbols]):
-        if rows is None:
-            out.failed.append(symbol)
-        else:
-            out.answers[symbol] = [r for r in rows if _in(r, first, last)]
+    out = Fetched(failed=list(symbols))
+    for _round in range(ROUNDS):  # the MCP fails a few calls in a few thousand, at random
+        asked, out.failed = out.failed, []
+        for symbol, rows in client.map_calls([(lambda s=s: one(s)) for s in asked]):
+            if rows is None:
+                out.failed.append(symbol)
+            else:
+                out.answers[symbol] = [r for r in rows if _in(r, first, last)]
+        if not out.failed:
+            break
     return out
 
 
@@ -262,23 +328,16 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - the MCP and the DB
     args = _parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    from ..settings import operator_settings, process_env
+    from ..settings import operator_settings
 
     settings = operator_settings()  # before the database module, which reads .env too
     from sqlalchemy import select
 
     from app.database import HatDataSessionLocal
 
-    from ..ids import uuid7
     from ..models import HatMarket
-    from .bhavcopy import to_bar_rows
     from .calendar import session_calendar
-    from .fyers_master import download_nse_cm
-    from .history_build import DbCatalog
-    from .mcp_client import client_from_env
-    from .renames import renames_from_bars
     from .store import DATASET_BARS, DataStore
-    from .symbol_history import seed_symbol_history
 
     store = DataStore(settings.data_root, memory_limit=settings.duckdb_memory)
     with HatDataSessionLocal() as session:
@@ -296,108 +355,239 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - the MC
     if market_id is None:
         sys.stderr.write("mcp_bars_no_market\n")
         return 2
-    fresh = [d for d in todo if not store.raw_exists(raw_name(d))]
-    by_day: dict[date, list[dict]] = {}
-    isins: dict[str, str] = {}
-    seen: dict[str, set[date]] = {}  # symbol -> the days the MCP answered for it
-    listed_isins: set[str] = set()
-    if fresh:
-        client = client_from_env(process_env())
-        if client is None:
-            sys.stderr.write("mcp_not_configured: no bhavcopy MCP endpoint (.env.example)\n")
-            return 2
-        before = max((d for d in stored_days if d < fresh[0]), default=None)
-        stored = _symbol_isins(store, before)
-        listed = fyers_listings(download_nse_cm())
-        refused = master_refused(listed, stored.values())
-        if refused is not None:
-            sys.stderr.write(refused + "\n")
-            return 2
-        listed_isins = set(listed.values())
-        symbols = universe(listed, stored)
-        first = before or fresh[0]  # the previous session too: its rows explain today's gaps
-        try:
-            months_for(first, fresh[-1])
-        except ValueError:
-            sys.stderr.write("mcp_span_too_long: fill more than three months with history_cli\n")
-            return 2
-        _say(f"mcp_bars: {len(symbols)} symbols for {fresh[0]}..{fresh[-1]}", True)
-        fetched = fetch_history(client, symbols, first, fresh[-1])
-        if fetched.failed:
-            _say(f"mcp_bars: {len(fetched.failed)} symbols failed: {fetched.failed[:20]}")
-            return 1
-        by_day = rows_by_day(fetched.answers)
-        seen = {
-            symbol: {d for r in rows if (d := parse_data_date(r.get("date"))) is not None}
-            for symbol, rows in fetched.answers.items()
-        }
-        isin_of = isin_lookup(listed, stored)
-        isins = {
-            f"{r['symbol']}|{r['series']}": isin
-            for rows in by_day.values()
-            for r in rows
-            if (isin := isin_of(str(r.get("symbol", "")), str(r.get("series", "")))) is not None
-        }
+    handed = {d: p for d in todo if (p := _handed(settings.data_root, d)) is not None}
+    fresh = [d for d in todo if d not in handed and not store.raw_exists(raw_name(d))]
+    try:
+        late, first = split_late(fresh, stored_days)
+    except ValueError:
+        sys.stderr.write("mcp_span_too_long: fill more than three months with history_cli\n")
+        return 2
+    run = _Run(store, late=set(late))
+    asked = [d for d in fresh if d not in run.late]
+    if asked and first is not None:
+        failed = _fetch(run, asked, first, stored_days)
+        if failed is not None:
+            return failed
+    return _build(run, todo, handed, market_id, dry_run=args.dry_run)
+
+
+@dataclass
+class _Run:
+    """What one run fetched and parsed, shared by its sessions."""
+
+    store: DataStore
+    late: set[date] = field(default_factory=set)  # holes beyond the MCP's window: manual
+    by_day: dict[date, list[dict]] = field(default_factory=dict)  # the answered rows by day
+    isins: dict[str, str] = field(default_factory=dict)  # "symbol|series" -> ISIN
+    seen: dict[str, set[date]] = field(default_factory=dict)  # symbol -> days the MCP answered
+    listed_isins: set[str] = field(default_factory=set)
+    parsed: dict[date, dict[str, str]] = field(default_factory=dict)  # MCP day -> ISIN -> symbol
+
+
+def _fetch(  # pragma: no cover - the MCP
+    run: _Run, asked: Sequence[date], first: date, stored_days: Collection[date]
+) -> int | None:
+    """Ask the MCP for every symbol over [first, last asked]; an exit code when it cannot."""
+    from ..settings import process_env
+    from .fyers_master import download_nse_cm
+    from .mcp_client import client_from_env
+
+    client = client_from_env(process_env())
+    if client is None:
+        sys.stderr.write("mcp_not_configured: no bhavcopy MCP endpoint (.env.example)\n")
+        return 2
+    before = max((d for d in stored_days if d < asked[0]), default=None)
+    stored = _symbol_isins(run.store, before)
+    listed = fyers_listings(download_nse_cm())
+    refused = master_refused(listed, stored.values())
+    if refused is not None:
+        sys.stderr.write(refused + "\n")
+        return 2
+    run.listed_isins = set(listed.values())
+    symbols = universe(listed, stored)
+    _say(f"mcp_bars: {len(symbols)} symbols for {asked[0]}..{asked[-1]} (from {first})", True)
+    fetched = fetch_history(client, symbols, first, asked[-1])
+    if fetched.failed:
+        _say(f"mcp_bars: {len(fetched.failed)} symbols failed: {fetched.failed[:20]}")
+        return 1
+    run.by_day = rows_by_day(fetched.answers)
+    run.seen = {
+        symbol: {d for r in rows if (d := parse_data_date(r.get("date"))) is not None}
+        for symbol, rows in fetched.answers.items()
+    }
+    isin_of = isin_lookup(listed, stored)
+    run.isins = {
+        f"{r['symbol']}|{r['series']}": isin
+        for rows in run.by_day.values()
+        for r in rows
+        if (isin := isin_of(str(r.get("symbol", "")), str(r.get("series", "")))) is not None
+    }
+    return None
+
+
+def _build(  # noqa: C901, PLR0912, PLR0915 - one ordered loop  # pragma: no cover - DB, store
+    run: _Run,
+    todo: Sequence[date],
+    handed: Mapping[date, Path],
+    market_id: object,
+    *,
+    dry_run: bool,
+) -> int:
+    """Build, check and (unless `dry_run`) write each session in order; the exit code."""
+    from app.database import HatDataSessionLocal
+
+    from ..ids import uuid7
+    from .history_build import DbCatalog
+    from .renames import renames_from_bars
+    from .store import DATASET_BARS
+    from .symbol_history import seed_symbol_history
+    from .update import hand
+
+    store = run.store
     catalog = DbCatalog(HatDataSessionLocal, market_id)
     run_id = str(uuid7())
-    code = 0
-    last_day: tuple[date, dict[str, str]] | None = None  # the session before, as parsed here
+    counts = {d: len(rows) for d, rows in run.by_day.items()}
+    answered = {d for days in run.seen.values() for d in days}
+    code, manual_days = 0, []
     for day in todo:
+        before = max((d for d in store.days(DATASET_BARS) if d < day), default=None)
+        prior = store.read_bars(before).height if before is not None else None
+        if day in handed:
+            if not _from_file(store, catalog, run_id, day, handed[day], dry_run=dry_run):
+                code = 1
+                break
+            continue
+        if day in run.late:
+            _say(f"{day}: a hole older than the MCP's three months: manual")
+            manual_days.append(day)
+            continue
         fetched_now = not store.raw_exists(raw_name(day))
         if not fetched_now:
             kept = json.loads(store.read_raw(raw_name(day)))
             rows, used = kept["rows"], kept["isins"]
         else:
-            rows = by_day.get(day, [])
+            rows = run.by_day.get(day, [])
             used = {
-                f"{r['symbol']}|{r['series']}": isins.get(f"{r['symbol']}|{r['series']}")
+                f"{r['symbol']}|{r['series']}": run.isins.get(f"{r['symbol']}|{r['series']}")
                 for r in rows
             }
             used = {k: v for k, v in used.items() if v is not None}
-        before = max((d for d in store.days(DATASET_BARS) if d < day), default=None)
-        prior = store.read_bars(before).height if before is not None else None
         result = parse_mcp_day(day, rows, lambda s, r, used=used: used.get(f"{s}|{r}"))
         parsed = result.parsed
         line = (
             f"{day}: {len(rows)} rows, {len(parsed.rows)} bars, invalid {parsed.invalid},"
             f" other series {parsed.other_series}, unmapped {len(result.unmapped)}"
         )
+        if fetched_now and absent(day, counts, prior):
+            _say(f"{line}: the MCP has later sessions but no row of this one: manual")
+            manual_days.append(day)
+            continue  # a later session does not wait for a session the MCP lacks
         if result.unmapped or not whole(len(parsed.rows), prior):
             _say(f"{line}: not whole (previous session {prior} bars), not written")
             code = 1
             break  # a later session waits for this one, as the archive build's order does
-        if last_day is None and before is not None:
-            last_day = (before, _isin_symbols(store, before))
-        if fetched_now and last_day is not None:
-            lost = unexplained(
-                last_day[1], {r.isin for r in parsed.rows}, seen, last_day[0], listed_isins
-            )
-            if lost:
-                _say(f"{line}: {len(lost)} of the previous session's stocks missing: {lost[:20]}")
-                _say(f"{day}: not written; the next run asks again")
-                code = 1
-                break
-        last_day = (day, {r.isin: r.symbol for r in parsed.rows})
-        if args.dry_run:
+        if fetched_now:
+            base = comparison_day({*store.days(DATASET_BARS), *run.parsed}, day, answered)
+            if base is not None:
+                previous = run.parsed.get(base) or _isin_symbols(store, base)
+                today = {r.isin for r in parsed.rows}
+                lost = unexplained(previous, today, run.seen, base, run.listed_isins)
+                if lost:
+                    _say(f"{line}: {len(lost)} of {base}'s stocks missing: {lost[:20]}")
+                    _say(f"{day}: not written; the next run asks again")
+                    code = 1
+                    break
+        run.parsed[day] = {r.isin: r.symbol for r in parsed.rows}
+        if dry_run:
             _say(f"{line} (dry run)")
             continue
         body = json.dumps({"rows": rows, "isins": used}, sort_keys=True).encode()
         store.store_raw(raw_name(day), body)
-        unknown = [r for r in parsed.rows if catalog.lookup(r.isin) is None]
-        if unknown:
-            catalog.register(unknown)
-        bars, unresolved = to_bar_rows(parsed, catalog.lookup, run_id, SOURCE_MCP)
-        if unresolved or not bars:
-            _say(f"{line}: {len(unresolved)} without an instrument, not written")
+        if not _write(store, catalog, run_id, parsed, SOURCE_MCP, line):
             code = 1
             break
-        store.write_bars(day, bars)
-        _say(f"{line}: written")
-    if not args.dry_run:
+    if manual_days:
+        files = [hand.bhavcopy(d) for d in manual_days]
+        _say(f"mcp_bars: manual: {hand.manual('bars', files, 'NSE bhavcopy needed')}")
+        code = code or EXIT_MANUAL
+    if not dry_run:
         with HatDataSessionLocal() as session:
             seed_symbol_history(session, market_id, renames_from_bars(store))
             session.commit()
     return code
+
+
+def _handed(root: Path, day: date) -> Path | None:
+    """The inbox's bhavcopy file of `day`, None when the owner has not handed it over."""
+    from .update.hand import find
+
+    try:
+        name = archive_name(day)
+    except BhavcopyError:
+        return None  # a day with no bhavcopy format (before ISINs, or the 2024 format gap)
+    return find(root, name)
+
+
+def _from_file(  # noqa: PLR0913  # pragma: no cover - the store and the DB
+    store: DataStore,
+    catalog: InstrumentCatalog,
+    run_id: str,
+    day: date,
+    path: Path,
+    *,
+    dry_run: bool,
+) -> bool:
+    """Build `day` from NSE's bhavcopy file the owner handed over, as the archive build does:
+    the file kept under `raw/` by its name, `parse_bhavcopy`, source `bhavcopy`. False when it
+    was not written (unreadable, no row, kept under that name with other bytes)."""
+    from .bhavcopy import SOURCE_BHAVCOPY, parse_bhavcopy
+    from .store import StoreError
+
+    data = path.read_bytes()
+    try:
+        parsed = parse_bhavcopy(day, data)
+    except BhavcopyError as exc:
+        _say(f"{day}: handed {path.name} unreadable ({exc.code}), not written")
+        return False
+    line = (
+        f"{day}: handed {path.name}, {len(parsed.rows)} bars, invalid {parsed.invalid},"
+        f" wrong date {parsed.wrong_date}, other series {parsed.other_series}"
+    )
+    if not parsed.rows:
+        _say(f"{line}: no row of the day, not written")
+        return False
+    if dry_run:
+        _say(f"{line} (dry run)")
+        return True
+    try:
+        store.store_raw(path.name, data)
+    except StoreError:
+        _say(f"{line}: raw/{path.name} already kept with other bytes, not written")
+        return False
+    return _write(store, catalog, run_id, parsed, SOURCE_BHAVCOPY, line)
+
+
+def _write(  # noqa: PLR0913  # pragma: no cover - the store and the DB
+    store: DataStore,
+    catalog: InstrumentCatalog,
+    run_id: str,
+    parsed: ParsedDay,
+    source: str,
+    line: str,
+) -> bool:
+    """Register the day's unknown ISINs and write its bars; False when a row has no instrument."""
+    from .bhavcopy import to_bar_rows
+
+    unknown = [r for r in parsed.rows if catalog.lookup(r.isin) is None]
+    if unknown:
+        catalog.register(unknown)
+    bars, unresolved = to_bar_rows(parsed, catalog.lookup, run_id, source)
+    if unresolved or not bars:
+        _say(f"{line}: {len(unresolved)} without an instrument, not written")
+        return False
+    store.write_bars(parsed.day, bars)
+    _say(f"{line}: written")
+    return True
 
 
 def _say(line: str, flush: bool = False) -> None:  # noqa: FBT001, FBT002 - a print

@@ -29,7 +29,7 @@ from sqlalchemy import func, select
 from app.paths import PROJECT_ROOT
 
 from ...settings import process_env
-from .plan import gaps, recent_sessions, sessions_to_fill
+from .plan import complete_through, gaps, missing_sessions, recent_sessions, sessions_to_fill
 
 BACKEND = PROJECT_ROOT / "backend"
 SCRIPTS = PROJECT_ROOT / "scripts" / "data"
@@ -254,13 +254,23 @@ def listing(ctx: Context) -> Done:
 
 
 def bars(ctx: Context) -> Done:
+    """The bhavcopy days still missing through `ctx.through`: the new sessions and any hole
+    after the first stored day. Its data is complete through the last session before the first
+    hole (`complete_through`), so the steps after it never run past a missing session. With the
+    web off, `mcp_bars` builds them from the bhavcopy MCP, or from NSE's file the owner handed
+    over (`hand.bhavcopy`, retired once its session is stored); a session the MCP does not
+    carry is `manual` (its file named), the later whole sessions written all the same."""
+    from ..mcp_bars import EXIT_MANUAL
     from ..store import DATASET_BARS
+    from . import hand
 
-    last = _last(_store(ctx).days(DATASET_BARS))
-    todo = sessions_to_fill(ctx.sessions, last, ctx.through)
+    stored = set(_store(ctx).days(DATASET_BARS))
+    good = complete_through(ctx.sessions, stored, ctx.through)
+    todo = missing_sessions(ctx.sessions, stored, ctx.through)
     if not todo:
-        return Done(last, "up to date")
-    if web():
+        return Done(good, "up to date")
+    on = web()
+    if on:
         tool = "history_cli"
         argv = module(
             "app.hat.data.history_cli", "--from", todo[0], "--to", ctx.through, "--resume"
@@ -269,12 +279,31 @@ def bars(ctx: Context) -> Done:
         tool = "mcp_bars"  # the bhavcopy MCP's rows, as the archive file would give them
         argv = module("app.hat.data.mcp_bars", "--from", todo[0], "--to", ctx.through)
     if ctx.dry_run:
-        return Done(last, f"{would([argv])} for {_days(todo)}")
+        return Done(good, f"{would([argv])} for {_days(todo)}")
     code = child(ctx, argv)
-    now = _last(_store(ctx).days(DATASET_BARS))
-    if code or now is None or now < ctx.through:
-        raise StepError(f"{tool} exited {code}, bars through {now}", now)
-    return Done(now, f"{tool} for {_days(todo)}")
+    stored = set(_store(ctx).days(DATASET_BARS))
+    good = complete_through(ctx.sessions, stored, ctx.through)
+    left = missing_sessions(ctx.sessions, stored, ctx.through)
+    if not on:
+        handed = [(d, hand.find(ctx.root, hand.bhavcopy(d).name)) for d in todo if d in stored]
+        _retire(ctx, [path for _d, path in handed if path is not None])
+    if not on and code == EXIT_MANUAL and left:
+        detail = hand.manual("bars", [hand.bhavcopy(d) for d in left], bars_note(left, stored))
+        raise StepManual(detail, good)
+    if code or left:
+        later = max(stored, default=None)
+        holes = [d for d in left if later is not None and d < later]
+        lack = f"; {bars_note(holes, stored)}" if holes else ""
+        raise StepError(f"{tool} exited {code}, bars through {good}{lack}", good)
+    return Done(good, f"{tool} for {_days(todo)}")
+
+
+def bars_note(left: Sequence[date], stored: set[date]) -> str:
+    """The `manual` lead for the sessions the MCP does not carry: which, and how far the bars
+    are stored past them."""
+    later = max(stored, default=None)
+    past = f", bars stored through {later}" if later is not None and later > left[0] else ""
+    return f"no bhavcopy MCP row for {_days(left)}{past}"
 
 
 def ingest(ctx: Context) -> Done:  # noqa: C901, PLR0915 - one loop, two source sets
@@ -301,11 +330,11 @@ def ingest(ctx: Context) -> Done:  # noqa: C901, PLR0915 - one loop, two source 
 
     store = _store(ctx)
     stored = set(store.days(DATASET_BARS))
-    todo = [
-        d
-        for d in sessions_to_fill(ctx.sessions, _last_job(INGEST_NIGHTLY), ctx.through)
-        if d in stored
-    ]
+    # in order up to the first session without bars: a session past a hole would compare its
+    # closes with the session before the hole, and the hole's own ingest would never run
+    todo = ready_prefix(
+        sessions_to_fill(ctx.sessions, _last_job(INGEST_NIGHTLY), ctx.through), stored
+    )
     on = web()
     if ctx.dry_run or not todo:
         return _each_session(ctx, INGEST_NIGHTLY, todo, lambda _d: lambda: None)

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -128,6 +128,33 @@ def sessions_to_fill(
     if last_good is None:
         return [through] if through in trading_days else []
     return sorted(d for d in trading_days if last_good < d <= through)
+
+
+def missing_sessions(
+    trading_days: Sequence[date], stored: Collection[date], through: date
+) -> list[date]:
+    """The sessions up to `through` with no stored day, oldest first: those after the first
+    stored day (a hole left by a session the source lacks, and the new ones), or `through`
+    alone with nothing stored (`sessions_to_fill`)."""
+    if not stored:
+        return sessions_to_fill(trading_days, None, through)
+    first = min(stored)
+    return sorted(d for d in trading_days if first < d <= through and d not in stored)
+
+
+def complete_through(
+    trading_days: Sequence[date], stored: Collection[date], through: date
+) -> date | None:
+    """The last session up to `through` that every session from the first stored day through it
+    is stored: a later stored day past a hole does not count. None with nothing stored."""
+    if not stored:
+        return None
+    first, last = min(stored), None
+    for day in sorted(d for d in trading_days if first <= d <= through):
+        if day not in stored:
+            break
+        last = day
+    return last
 
 
 def recent_sessions(
