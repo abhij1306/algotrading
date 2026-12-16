@@ -395,6 +395,15 @@ rules they produce are in `invariants.md`; the numbers live in the code and the 
     without it a held name keeps its old weight as the book widens or narrows and cash sits
     idle. **Backtest only** until live records the decision with its
     plan: a live night under it records nothing (`rotation_wide_book_not_live`).
+  - `lowvol_blend: {weight, sessions}` (e.g. `{"weight": 0.5, "sessions": 252}`): rank on one
+    score, (1 - weight) z(the score) + weight z(-volatility), both z-scores across the names
+    scored that night, the score the one the rules rank on (after `industry_relative`), the
+    volatility the sample deviation of the name's daily total returns over the last `sessions`
+    sessions, raw (a return beside a missing bar is left out, not forward-filled). It is the
+    defensive-partner study's variant I1, which cut the median-offset max drawdown at signal
+    level (38.8% to 28.8%) for about 4 points of CAGR. The blend replaces the night's score, so
+    it is the score every book records (backtest trades, the daily replay and live's planned
+    night); backtest, replay and live rank the same way.
   - Universe cross-check `TOP_TRADED_<N>` (`--universe TOP_TRADED` is 500): a research universe
     formed from the daily bars only, so delisted names are in it: the `N` ordinary-equity
     stocks with the highest median EQ traded value over the 126 sessions through the last

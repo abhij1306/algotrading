@@ -558,6 +558,16 @@ class InverseBeta(Model):
     floor: float = Field(default=0.5, gt=0, le=2)
 
 
+class LowVolBlend(Model):
+    """A rotation's low-volatility blend (`engine.rotation.lowvol_blend`): each name ranks on
+    (1 - `weight`) z(its score) + `weight` z(-volatility), both z-scores across the names scored
+    that night, the volatility the sample deviation of its daily total returns over the last
+    `sessions` sessions ending on the decision close."""
+
+    weight: float = Field(default=0.5, gt=0, le=1)
+    sessions: int = Field(default=252, ge=20, le=504)
+
+
 MAX_BUFFER = 1000  # the deepest hold buffer a rotation may have, a wide book's included
 
 
@@ -678,9 +688,10 @@ class Rotation(Model):
     holds a sale at or within one tick of its lower one (`engine.rotation.near_limit`);
     `industry_relative` ranks each name on its score less the median score of its industry that
     night (`engine.rotation.industry_relative`); `wide_book` (unset: off) holds more names while
-    a breadth rule is off (`WideBook`); `fundamentals` (unset: off) screens the passers on
-    point-in-time quality and value (`Fundamentals`). All of these are left out of the canonical
-    form at their defaults, so stored configs keep their hash."""
+    a breadth rule is off (`WideBook`); `lowvol_blend` (unset: off) ranks on the score blended
+    with low volatility, after `industry_relative` (`LowVolBlend`); `fundamentals` (unset: off)
+    screens the passers on point-in-time quality and value (`Fundamentals`). All of these are
+    left out of the canonical form at their defaults, so stored configs keep their hash."""
 
     rebalance: Literal["month_end", "fortnight", "weekly"] = "month_end"
     offset_sessions: int = Field(default=0, ge=0, le=20, exclude_if=lambda v: not v)
@@ -707,6 +718,7 @@ class Rotation(Model):
     refuse_near_limit: bool = Field(default=False, exclude_if=lambda v: not v)
     industry_relative: bool = Field(default=False, exclude_if=lambda v: not v)
     wide_book: WideBook | None = Field(default=None, exclude_if=lambda v: v is None)
+    lowvol_blend: LowVolBlend | None = Field(default=None, exclude_if=lambda v: v is None)
     fundamentals: Fundamentals | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")

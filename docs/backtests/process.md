@@ -329,6 +329,7 @@ line flag sets the same for one run or every variant.
 | Rotation refusal near the price band (a buy at or within a tick of the upper band passed over, a sale at the lower one held; counted in `metrics.rotation.near_limit_refused`; off by default) | `set: ['rotation.refuse_near_limit=true']` | `--set` |
 | Rotation size-aware impact (C x sqrt(order value / 20-session median traded value) bps on each rotation market order beside the slippage, cap 1000; `metrics.rotation.impact`; off by default) | `impact_bps: 100` (a portfolio file's `conventions: {impact_bps: 100}`) | `--impact-bps` |
 | Rotation industry-relative momentum (each score less its industry's median that night; an unknown industry keeps its raw score; off by default) | `set: ['rotation.industry_relative=true']` | `--set` |
+| Rotation low-volatility blend (rank on (1 - weight) z(score) + weight z(-volatility) over the names scored that night, volatility the std of the last `sessions` daily total returns; the recorded scores are the blend; unset = off) | `set: ['rotation.lowvol_blend={"weight": 0.5, "sessions": 252}']` | `--set` |
 | Rotation wider book in weak markets (while the checks fire on a rebalance close, `top_n` names and the buffer raised in proportion; backtest only; `metrics.rotation.wide_rebalances`; unset = off) | `set: ['rotation.wide_book={"top_n": 30, "checks": [{"rule": "breadth_above", "min_pct": 40}]}']` | `--set` |
 | Risk per trade | `risk_pct: 0.005` | `--risk-pct` |
 | Sleeve weight | `sleeve_weight: 0.5` | `--sleeve-weight` |
