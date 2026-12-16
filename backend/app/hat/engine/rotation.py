@@ -290,11 +290,12 @@ def volatilities(closes: np.ndarray, sessions: int) -> np.ndarray:
 def lowvol_blend(values: np.ndarray, vol: np.ndarray, rule: LowVolBlend) -> np.ndarray:
     """(1 - weight) z(`values`) + weight z(-`vol`), each z-score across the names `values`
     scores (a NaN value is not scored, and its volatility counts for no one); NaN where either
-    part is NaN."""
-    scored = np.isfinite(values)
-    return (1 - rule.weight) * zscores(values) + rule.weight * zscores(
-        np.where(scored, -vol, np.nan)
-    )
+    part is NaN. With weight 1 the score only says who is scored: its z-score is not read, so
+    scores without spread still rank on volatility."""
+    low = zscores(np.where(np.isfinite(values), -vol, np.nan))
+    if rule.weight == 1:
+        return low
+    return (1 - rule.weight) * zscores(values) + rule.weight * low
 
 
 def ranked(names: Sequence[str], values: np.ndarray) -> list[tuple[str, float]]:

@@ -107,6 +107,14 @@ def test_full_weight_ranks_the_scored_names_by_low_volatility_alone() -> None:
     assert [name for name, _ in ranks] == ["lo", "mid", "hi"]
 
 
+def test_full_weight_ranks_on_volatility_even_when_the_scores_have_no_spread() -> None:
+    values = np.array([1.0, 1.0, 1.0, np.nan])  # zero spread: the score z-scores are all NaN
+    vol = np.array([0.03, 0.01, 0.02, 0.001])
+    found = rotation.lowvol_blend(values, vol, LowVolBlend(weight=1))
+    assert np.argsort(-found[:3]).tolist() == [1, 2, 0]
+    assert math.isnan(found[3])  # not scored: not ranked, however low its volatility
+
+
 def _run(offset: int, snapshot: str) -> dict[str, object]:
     rotation_keys = {"top_n": 20, "offset_sessions": offset}
     return {
