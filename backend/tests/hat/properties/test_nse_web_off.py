@@ -254,3 +254,63 @@ def test_a_call_fails_when_no_session_is_ever_found() -> None:
     transport = HttpTransport({"nse-bhavcopy": "http://fixture.invalid"}, post=post)
     with pytest.raises(McpTransportError):
         transport.call("nse-bhavcopy", "get_stock_history", {})
+
+
+class Stateless:
+    """A server that keeps no sessions (NSE's since December 2026): `initialize` answers 200
+    with no session id and any replica answers `tools/call` sent with no session header; a
+    call that carries one is refused, as a stateless server has no such session."""
+
+    def __init__(self) -> None:
+        self.methods: list[str] = []
+        self.sent_session = False
+
+    def post(
+        self, _url: str, *, json: Mapping[str, Any], headers: Mapping[str, str], **_k: object
+    ) -> Replicas.Response:
+        self.methods.append(str(json.get("method")))
+        if "Mcp-Session-Id" in headers:
+            self.sent_session = True
+            return Replicas.Response(400)
+        if json.get("method") == "initialize":
+            body = {"jsonrpc": "2.0", "id": json["id"], "result": {"protocolVersion": "x"}}
+            return Replicas.Response(200, _text(body))
+        result = {"content": [{"type": "text", "text": _text({"ok": True})}], "isError": False}
+        return Replicas.Response(200, _text({"jsonrpc": "2.0", "id": json["id"], "result": result}))
+
+
+def test_a_stateless_server_is_called_without_a_session() -> None:
+    """Harm: every bars call failing `mcp_transport` because the server gave no session id."""
+    server = Stateless()
+    transport = HttpTransport({"nse-bhavcopy": "http://fixture.invalid"}, post=server.post)
+    for _ in range(20):
+        assert transport.call("nse-bhavcopy", "get_stock_history", {}) == {"ok": True}
+    assert server.methods == ["initialize"] + ["tools/call"] * 20  # one handshake, no misses
+    assert not server.sent_session
+    assert transport.is_stateless("nse-bhavcopy")
+    assert transport.pool_size("nse-bhavcopy") == 0
+
+
+def test_a_failed_stateless_call_initializes_again() -> None:
+    """A server that turns stateful again gets sessions on the next call."""
+    stateful = Replicas(0)
+    stateless = Stateless()
+    server = {"now": stateless.post}
+
+    def post(url: str, **k: object) -> Replicas.Response:
+        return server["now"](url, **k)
+
+    transport = HttpTransport({"nse-bhavcopy": "http://fixture.invalid"}, post=post)
+    assert transport.call("nse-bhavcopy", "get_stock_history", {}) == {"ok": True}
+    server["now"] = stateful.post
+    with pytest.raises(McpTransportError):  # the sessionless call another server refuses
+        transport.call("nse-bhavcopy", "get_stock_history", {})
+    assert not transport.is_stateless("nse-bhavcopy")
+    answered = 0
+    for _ in range(20):
+        try:
+            answered += transport.call("nse-bhavcopy", "get_stock_history", {}) == {"ok": True}
+        except McpTransportError:
+            pass
+    assert answered >= 18
+    assert 1 <= transport.pool_size("nse-bhavcopy") <= 4
