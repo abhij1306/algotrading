@@ -2,7 +2,8 @@
 `lowvol_blend`, `ranking`): the key is set through a run override and left out of the canonical
 form when unset, and the ranking it gives is the reference study's (variant I1 of the defensive
 partner test: score 0.5 z(riskadj) + 0.5 z(-vol) over the night's scored names, vol the sample
-deviation of the last 252 daily total returns) for the same closes."""
+deviation of the last 252 daily total returns) for the same closes. Also `compare --offsets`'
+refusal of runs read from different data (`same_but_offset`)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import math
 import numpy as np
 import pytest
 
+from app.hat.backtest.compare import same_but_offset
 from app.hat.backtest.overrides import Overrides, parse_set
 from app.hat.engine import rotation
 from app.hat.engine.strategy.config import LowVolBlend, Rotation, parse_config
@@ -103,3 +105,19 @@ def test_full_weight_ranks_the_scored_names_by_low_volatility_alone() -> None:
     closes = 100 * np.cumprod(1 + 0.002 + steps, axis=0)
     ranks = rotation.ranking(["hi", "lo", "mid"], closes, rules)
     assert [name for name, _ in ranks] == ["lo", "mid", "hi"]
+
+
+def _run(offset: int, snapshot: str) -> dict[str, object]:
+    rotation_keys = {"top_n": 20, "offset_sessions": offset}
+    return {
+        "config": {"resolved": {"strategy": {"rotation": rotation_keys}}},
+        "data": {"period_start": "2013-01-01", "period_end": "2021-12-31",
+                 "universe": "NIFTY500", "data_snapshot_id": snapshot},
+    }  # fmt: skip
+
+
+def test_an_offset_sweep_over_a_data_revision_is_refused() -> None:
+    # compare --offsets: a changed data snapshot must not pass as an offset effect
+    same_but_offset([_run(0, "a"), _run(5, "a")])
+    with pytest.raises(ValueError, match="offsets_data_differs"):
+        same_but_offset([_run(0, "a"), _run(5, "b")])
