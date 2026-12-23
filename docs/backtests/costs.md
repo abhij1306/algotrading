@@ -4,8 +4,8 @@ A fill is charged under the file of its cost-model version in force on its trade
 (`backend/app/hat/cost_models/<version>/<effective_from>.yaml`, `costs.charges`); a run records
 the digest of every file in force in its window. The default is `cnc-delivery-3`;
 `cnc-delivery-2` (no Fyers delivery brokerage from 2024-10-01, no 2026-03-01 change) and
-`cnc-delivery-1` stay packaged so their runs can be rerun (the first had a lower pre-2020 stamp duty and
-SEBI fee, no IPFT, GST on the SEBI fee throughout and today's DP charge throughout). The
+`cnc-delivery-1` stay packaged so their runs can be rerun (`cnc-delivery-1` had a lower
+pre-2020 stamp duty and SEBI fee, no IPFT, GST on the SEBI fee throughout and today's DP charge throughout). The
 hand-worked charges of a buy and a sell per period are the tests of `charges`
 (`tests/hat/properties/test_costs.py`, `test_charges_hand_worked`).
 

@@ -22,8 +22,10 @@ find_python() {
       if [[ -x "$candidate" ]]; then printf '%s' "$candidate"; return 0; fi
     done
   done
-  if [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
-    printf '%s' "$VIRTUAL_ENV/bin/python"; return 0
+  if [[ -n "${VIRTUAL_ENV:-}" ]]; then
+    for candidate in "$VIRTUAL_ENV/bin/python" "$VIRTUAL_ENV/Scripts/python.exe"; do
+      if [[ -x "$candidate" ]]; then printf '%s' "$candidate"; return 0; fi
+    done
   fi
   return 1
 }
