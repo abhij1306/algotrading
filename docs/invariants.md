@@ -116,7 +116,12 @@ touching orders: `.claude/skills/trading-safety/SKILL.md`.
   probed with a modify to its own trigger and, refused, placed again at once. A lost sale of an
   earlier session is settled from the holdings net of the owner's own shares (the holding
   baseline a reconciliation recorded before the sale); with no baseline the position sells
-  nothing until the owner books that sale. A lost entry of an earlier session is never rejected
+  nothing until the owner books that sale. A sale or day stop the broker took in an earlier
+  session and today's order book does not show (HAT was down when it ended) is dead: it neither
+  protects the position nor holds back a stop or an exit, and is settled from the holdings the
+  same way, from 08:40 on a trading day (shares missing from them count as sold only once the
+  session is open). A market sale left resting unfilled is always told (`sale.unfilled`). A lost
+  entry of an earlier session is never rejected
   on today's book: it ends only when the holdings show no shares beyond HAT's other open
   positions of the symbol; otherwise it stays unsure and the owner is told URGENT
   (`entry.unresolved`).
@@ -142,7 +147,9 @@ touching orders: `.claude/skills/trading-safety/SKILL.md`.
   expiry 5 minutes; Take re-checks `max_chase`; unknown chats are ignored. Free text never makes
   an order; auto, `/arm` and `/flatten` need a second confirmation. A confirmed flatten trips the
   account kill before it sells. An entry fill landing after a flatten sold its position is sold
-  under that same confirmation.
+  under that same confirmation, and so are the shares a flatten could not sell at once (another
+  sale worked, or its own was refused or ended short), at each fill sync until 15:15 that day and
+  never while the trade book lags a sale the order book shows filled.
 - **Policy changes.** Live levers only reduce risk; an increase waits 7 days and passes the
   evidence gate; a decrease withdraws every pending version, so a later decrease is never
   overridden; policy and strategy versions are immutable (`configs.records.record_rules`). The

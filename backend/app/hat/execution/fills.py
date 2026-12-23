@@ -103,6 +103,7 @@ from .order_book import (
     MAX_SALE_REJECTIONS,
     TagBook,
     adopt_broker_order,
+    booked_qty,
     record_broker_status,
     rejected_sales,
 )
@@ -235,6 +236,11 @@ class SyncReport:
     gtt_book: frozenset[str] | None = None
     gtt_read_at: datetime | None = None
     gtt_unprotected: list[uuid.UUID] = field(default_factory=list)
+    # The order ids today's order book showed (an earlier session's day order it does not hold has
+    # ended unseen), and the positions with a sale the order book shows filled beyond the fills
+    # HAT booked (the trade book lags): their open quantity still counts shares already sold.
+    order_ids: frozenset[str] = frozenset()
+    behind: set[uuid.UUID] = field(default_factory=set)
 
 
 @dataclass
@@ -322,6 +328,7 @@ class FillSync:
             report.gtt_read_at = self._clock.now()
             report.gtt_book = self._read_gtts(account_id, now)
         orders = list(self._broker.orders())
+        report.order_ids = frozenset(order.order_id for order in orders)
         book = self._broker.trades()
         if book.skipped:
             # a foreign trade the adapter cannot read is out of scope for the sync (D118)
@@ -347,9 +354,41 @@ class FillSync:
         """Steps 1-5 into HAT's book: adoptions, fills, statuses and the triggered GTTs' sales.
         No broker call and no position lock; the positions they touch are protected later."""
         self._adopt(session, sync)
+        sold = self._sold_in_book(session, sync)  # before a fill ends the GTT it is matched to
         self._trades(session, sync)
         self._statuses(session, sync)
         self._gtt_sales(session, sync)
+        self._behind(session, sync, sold)
+
+    @staticmethod
+    def _behind(session: Session, sync: _SyncPass, sold: dict[uuid.UUID, int]) -> None:
+        """`SyncReport.behind`: the positions of the sales and stops whose shares sold in the order
+        book (`sold`, by HAT order id) are more than the fills HAT has booked for them."""
+        booked = booked_qty(session, sold)
+        rows = session.execute(
+            select(HatOrder.id, HatOrder.position_id).where(HatOrder.id.in_(sold))
+        )
+        sync.report.behind = {
+            position_id
+            for order_id, position_id in rows
+            if position_id is not None and booked.get(order_id, 0) < sold[order_id]
+        }
+
+    def _sold_in_book(self, session: Session, sync: _SyncPass) -> dict[uuid.UUID, int]:
+        """The shares the order book shows sold, by the HAT sale, stop or GTT they are of."""
+        sold: dict[uuid.UUID, int] = defaultdict(int)
+        for row in sync.rows.values():
+            found = sync.book.for_row(row) if row.purpose != ENTRY else None
+            if found is not None and found.filled_qty > 0:
+                sold[row.id] += found.filled_qty
+        children = self._gtt_children(
+            session, sync.orders, self._working_gtts(session, sync.account_id)
+        )
+        for order in sync.orders:
+            gtt = children.get(order.order_id)
+            if gtt is not None and order.filled_qty > 0:
+                sold[gtt.id] += order.filled_qty
+        return sold
 
     @staticmethod
     def _commit(session: Session, sync: _SyncPass) -> _Settled:

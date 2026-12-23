@@ -158,6 +158,7 @@ class ManagerFlattener:
             total.positions += report.positions
             total.sent += report.sent
             total.failed += report.failed
+            total.waiting += report.waiting
         return total
 
 
@@ -299,12 +300,18 @@ def _flatten(ctx: ButtonContext, session: Session) -> Reply:
             "positions": report.positions,
             "sent": report.sent,
             "failed": report.failed,
+            "waiting": report.waiting,
         },
         occurred_at=ctx.now,
     )
     text = f"Flatten: {report.sent} of {report.positions} position(s) sent"
     if report.failed:
         text += f"; {report.failed} failed, see the alerts"
+    if report.waiting:
+        text += (
+            f"; {report.waiting} not sent yet (another sale of it works, or see the alerts):"
+            " tried again every minute until 15:15 today"
+        )
     text += _KILLED
     return Reply(True, text=text)
 

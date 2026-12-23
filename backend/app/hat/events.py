@@ -79,6 +79,7 @@ EVENT_GROUPS: dict[str, tuple[str, ...]] = {
         "order.rejected",
         "order.filled",
         "order.cancelled",
+        "order.expired",  # the owner's contract note shows an earlier session's sale never sold
         "gtt.placed",
         "gtt.refreshed",
         "gtt.triggered",
@@ -92,6 +93,7 @@ EVENT_GROUPS: dict[str, tuple[str, ...]] = {
         "exit.close_gap",
         "position.rescaled",
         "position.qty_corrected",
+        "position.flatten_requested",  # a confirmed /flatten: sold until nothing is open
         "corporate_action.unhandled",
         "corporate_action.resolved",
         "corporate_action.demerger_exit",
