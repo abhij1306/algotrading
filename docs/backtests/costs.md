@@ -2,15 +2,18 @@
 
 A fill is charged under the file of its cost-model version in force on its trade date
 (`backend/app/hat/cost_models/<version>/<effective_from>.yaml`, `costs.charges`); a run records
-the digest of every file in force in its window. The default is `cnc-delivery-2`;
-`cnc-delivery-1` stays packaged so its runs can be rerun (it had a lower pre-2020 stamp duty and
+the digest of every file in force in its window. The default is `cnc-delivery-3`;
+`cnc-delivery-2` (no Fyers delivery brokerage from 2024-10-01, no 2026-03-01 change) and
+`cnc-delivery-1` stay packaged so their runs can be rerun (the first had a lower pre-2020 stamp duty and
 SEBI fee, no IPFT, GST on the SEBI fee throughout and today's DP charge throughout). The
 hand-worked charges of a buy and a sell per period are the tests of `charges`
 (`tests/hat/properties/test_costs.py`, `test_charges_hand_worked`).
 
 Rates are of the fill's value (qty x price) per side; each component is rounded to the paisa,
-GST (service tax before 2017-07-01) is charged on the taxable components' sum. Brokerage is 0
-(Fyers delivery) and the clearing charge is 0 to the client.
+GST (service tax before 2017-07-01) is charged on the taxable components' sum. Brokerage
+(Fyers delivery) is 0 before 2024-10-01 and from then the lower of 0.3% and Rs 20 per executed
+order; the clearing charge is 0 to the client. The brokerage is Fyers' for every run and shadow
+fill, whichever broker is active.
 
 | From | STT (buy, sell) | Stamp duty | NSE txn | IPFT | SEBI fee | Tax on txn (+SEBI, IPFT) | DP per sell day |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -32,11 +35,18 @@ GST (service tax before 2017-07-01) is charged on the taxable components' sum. B
 | 2023-04-01 | | | 0.00325% | Rs 10/cr, GST | | | |
 | 2024-04-01 | | | 0.00322% | | | | |
 | 2024-10-01 | | | 0.00297% | | | | |
+| 2026-03-01 | | | 0.0030699% | Rs 0.01/cr, GST | | | |
 
 A blank cell carries the row above.
 
 **Sources.**
 
+- Brokerage: Fyers' notice "Revision of brokerage, MTF interest and other charges effective October
+  1, 2024" (2024-09-30) and fyers.in/charges-list: delivery at 0.3% or Rs 20 per executed order,
+  whichever is lower, with GST.
+- NSE transaction charge and IPFT from 2026-03-01: NSE/FA/73061 (2026-02-27) returns the IPFT
+  levy to its level before April 2023 and moves the difference into the transaction charge; the
+  two rates are read from fyers.in/charges-list, since the circular itself was not reachable.
 - STT on delivery, buys and sells, Finance (No. 2) Act 2004 s.98: 0.125% to 2012-06-30, 0.1%
   from 2012-07-01 (Finance Act 2012; NSE/FATAX/20990), unchanged since.
 - Stamp duty before 2020-07-01 was a state levy on the broker's contract note. HAT charges the
@@ -67,4 +77,5 @@ A blank cell carries the row above.
 - DP charge (Fyers, per scrip per sell day, tax included): Rs 15.50 + tax before 2021-08-05,
   Rs 12.50 + 18% GST after (Fyers support, "What are the DP charges at Fyers"; fyers.in charges
   list). Fyers' tariff before 2021 is not published; the Rs 15.50 base is used from 2011-06-22 on
-  with the tax in force.
+  with the tax in force. The 2024-10-01 notice also names Rs 3.50 per sale; the current list and
+  support pages say Rs 12.50 (Rs 3.50 CDSL + Rs 9 Fyers), kept throughout as the higher one.

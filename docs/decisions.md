@@ -234,7 +234,7 @@ rules they produce are in `invariants.md`; the numbers live in the code and the 
   slippage against the trade, then the versioned statutory charges (`costs.py`), so shadow
   results are net of what real trading pays.
 - **Dated cost schedule.** A fill is charged under the file of its cost-model version in force on
-  its trade date (`cost_models/cnc-delivery-2/`, from 2011-06-22, HAT's first bar day);
+  its trade date (`cost_models/cnc-delivery-3/`, from 2011-06-22, HAT's first bar day);
   a run records the digest of every file in force in its window. The rates, their dates and
   sources: `docs/backtests/costs.md`. Stamp duty before 2020-07-01 was a state levy: HAT charges
   the Maharashtra rate. The DP charge is flat per instrument per sell day: the first sale of an
