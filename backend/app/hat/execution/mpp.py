@@ -16,6 +16,8 @@ does not count a re-send as a rejection), the fill sync and the `TradeManager` c
   until it fills. A re-send that could not follow before the order cutoff leaves it resting.
 - **A triggered GTT's market sale** (`remarket`, with `enabled`): one the book shows at the
   market but still resting is asked to go at the market again at each sync.
+- **A sale that keeps resting** because the re-send is off, or no re-send could follow before the
+  order cutoff, is alerted once (`sale.unfilled`, code `sale_resting`): nothing else sells it.
 - **Alerts**: while the instrument's last trade is at its lower circuit the sale is left in the
   queue (a re-send would lose its place) and alerted once (`sale.unfilled`, code
   `lower_circuit_locked`); the owner is paged URGENT at the `page_after`th miss of a sale
@@ -131,6 +133,7 @@ class MarketProtection:
         self._page_after = page_after
         self._gtt_misses: dict[str, int] = {}  # a triggered GTT's market sale asked again
         self._locked_alerted: set[str] = set()  # sales alerted at the lower circuit
+        self._resting_alerted: set[str] = set()  # sales left resting, alerted
 
     # --- the fill sync ----------------------------------------------------------------------------
 
@@ -200,22 +203,23 @@ class MarketProtection:
         self, session: Session, report: SyncReport, now: datetime, seller: SaleSender
     ) -> None:
         """Send again the shares of each sale HAT cancelled that has now ended; then, when
-        `enabled`, cancel each market sale resting unfilled so the next sync sends it fresh.
-        One sale's failure leaves the others."""
+        `enabled`, cancel each market sale resting unfilled so the next sync sends it fresh (else
+        tell the owner of it, once). One sale's failure leaves the others."""
         for row_id in report.resend:
             try:
                 self._send_again(session, row_id, now, seller)
             except Exception:
                 session.rollback()
                 logger.exception("re-send of sale %s failed", row_id)
-        if not self.enabled:
-            return
         for row_id, found in report.resting:
             try:
-                self._cancel_resting(session, row_id, found, now, seller)
+                if self.enabled:
+                    self._cancel_resting(session, row_id, found, now, seller)
+                else:
+                    self._leave_resting(session, row_id, now)
             except Exception:
                 session.rollback()
-                logger.exception("cancel of resting sale %s failed", row_id)
+                logger.exception("resting sale %s failed", row_id)
 
     @staticmethod
     def _send_again(session: Session, row_id: uuid.UUID, now: datetime, seller: SaleSender) -> None:
@@ -231,6 +235,28 @@ class MarketProtection:
         qty = position.qty_open if row.purpose != EXIT_PARTIAL else row.qty - sold
         seller.sell_again(session, position, row, qty, now)
 
+    def _leave_resting(self, session: Session, row_id: uuid.UUID, now: datetime) -> None:
+        """Tell the owner once of a market sale left resting unfilled: `lower_circuit_locked`
+        while its instrument is locked there, else `sale_resting`."""
+        row = session.get(HatOrder, row_id)
+        if row is None or row.position_id is None:
+            return
+        position = session.get(HatPosition, row.position_id)
+        if position is None:
+            return
+        detail = {
+            "bot_id": str(position.bot_id),
+            "signal_id": str(row.signal_id),
+            "position_id": str(position.id),
+        }
+        if self._locked(session, position.instrument_id, now):
+            self._alert_locked(row.tag, detail, now)
+        elif row.tag not in self._resting_alerted:
+            self._resting_alerted.add(row.tag)
+            self._notifier.alert(
+                ALERT_SALE_UNFILLED, trade_date_of(now), {**detail, "code": SALE_RESTING}
+            )
+
     def _cancel_resting(
         self,
         session: Session,
@@ -241,8 +267,8 @@ class MarketProtection:
     ) -> None:
         """Cancel a market sale resting unfilled so it is sent again fresh, unless its
         instrument is locked at the lower circuit (alerted once, left in the queue) or the
-        re-send, a sync later, would fall after the order cutoff (left resting); the owner is
-        paged at the `page_after`th miss."""
+        re-send, a sync later, would fall after the order cutoff (left resting, alerted); the
+        owner is paged at the `page_after`th miss."""
         row = session.get(HatOrder, row_id)
         if row is None or row.position_id is None or row.broker_order_id is None:
             return
@@ -260,7 +286,9 @@ class MarketProtection:
             if row.status not in LIVE:
                 return
             if not seller.orders_allowed(now + RESTING_AFTER):
-                return  # no re-send could follow before the cutoff: the sale keeps resting
+                # no re-send could follow before the cutoff: the sale keeps resting
+                self._leave_resting(session, row_id, now)
+                return
             if self._locked(session, position.instrument_id, now):
                 self._alert_locked(row.tag, detail, now)
                 return
