@@ -279,6 +279,7 @@ from .fills import (
 from .intraday import (
     EP_ESTIMATE,
     NO_CATALYST_MODE,
+    after_limit_fill,
     after_trigger,
     replay,
     session_admitted,
@@ -546,6 +547,18 @@ class _Held:
     leg: int = 0  # the strategy it entered under (`_Run.legs`)
 
 
+@dataclass(frozen=True)
+class _EntryPath:
+    """The rest of an entry's day from its fill at `price`: `down` the way to a low below it
+    (None: none), then up to `high`; `at` is the entry's time."""
+
+    position: HatPosition
+    price: Decimal
+    high: Decimal
+    down: Bar | None
+    at: datetime
+
+
 @dataclass
 class _Leg:
     """One strategy of the run (the run's own first, then each co-sleeve, `RunSpec.co_sleeves`):
@@ -785,6 +798,7 @@ class _Run:
             }
         )
         self.held: dict[uuid.UUID, _Held] = {}
+        self.entered: list[_EntryPath] = []  # the day's entries whose path is still to come
         self.seen_results: set[uuid.UUID] = set()
         self.closed: date | None = None  # the last session whose close phase has run
         self.ambiguous_days: set[date] = set()
@@ -876,11 +890,16 @@ class _Run:
                     leg.allocations[day] = None if allocations is None else allocations[n]
             if self.overlay is not None:
                 self.overlay.open_session(day, self._free_cash())
-            self._morning(day, prev)
+            # The day's entries see what the open closed, never a stop or target hit later in
+            # the day: those free no slot or cash, and step no ladder or stop-out count, for an
+            # entry that may have come before them.
+            held = self._open_phase(day, prev)
             self._rotate(day, prev)
             self._sync_ladder()
             if prev is not None:
                 self._entries(day, prev)
+            self._session_paths(day, held)
+            self._sync_ladder()
             self.view.close(day)  # the close phase decides on the daily close (decisions.md)
             self._close_phase(day)
             if prev is not None:
@@ -1012,7 +1031,10 @@ class _Run:
         volumes = self.view.volumes_through(held.instrument_id, prev, count)
         return exits.top_signal_seen(rules, [b.close for b in bars], volumes)
 
-    def _morning(self, day: date, prev: date | None) -> None:
+    def _open_phase(self, day: date, prev: date | None) -> list[tuple[HatPosition, Bar]]:
+        """The held positions' dividends and their exits at the open; returns each position that
+        trades today with its bar, for its path through the session (`_session_paths`)."""
+        trading: list[tuple[HatPosition, Bar]] = []
         regime_off = [
             prev is not None
             and not regime_allows_longs(
@@ -1048,8 +1070,22 @@ class _Run:
             self._evaluate(position, nightly, "nightly", _at(day, _AT_OPEN))
             if position.closed_at is None:
                 self._evaluate(position, exits.ExitView(bar.open), "live", _at(day, _AT_OPEN, 1))
+            if position.closed_at is None:
+                trading.append((position, bar))
+        return trading
+
+    def _session_paths(self, day: date, held: Sequence[tuple[HatPosition, Bar]]) -> None:
+        """The session after the open, once every entry of the day is decided: the positions held
+        from before go down to the low, then up to the high; then each of the day's entries takes
+        its own path from its fill (`_enter`)."""
+        for position, bar in held:
             self._down_leg(position, bar, _at(day, _AT_LOW))
             self._up_leg(position, bar.open, bar.high, day, _at(day, _AT_HIGH))
+        entered, self.entered = self.entered, []
+        for path in entered:
+            if path.down is not None:
+                self._down_leg(path.position, path.down, path.at + timedelta(seconds=1))
+            self._up_leg(path.position, path.price, path.high, day, path.at + timedelta(seconds=2))
 
     # --- rotation (`rotation`) ----------------------------------------------------------------
 
@@ -1974,7 +2010,6 @@ class _Run:
             bar = self.view.bar(candidate.symbol, day)
             if bar is None:  # pragma: no cover - `_open_for` and the scan read the same bars
                 continue
-            dip, high = after_trigger(bars[candidate.symbol], fired.at, bar.low)
             traded = traded_low_after(bars[candidate.symbol], fired.at)
             if (
                 planned.limit is None
@@ -1985,6 +2020,12 @@ class _Run:
                 # at or below it, so nothing fills
                 self._skip(SKIP_LIMIT_NOT_REACHED, row)
                 continue
+            # a LIMIT's path starts where it fills, a stop order's at its trigger
+            dip, high = (
+                after_limit_fill(bars[candidate.symbol], fired.at, planned.entry, bar.low)
+                if planned.limit is None
+                else after_trigger(bars[candidate.symbol], fired.at, bar.low)
+            )
             criteria = tuple(
                 {"stage": stage, **outcome.to_json()}
                 for stage, outcomes in (
@@ -2376,7 +2417,8 @@ class _Run:
         prev: date,
         at: datetime,
     ) -> None:
-        """Open the entry, or record it Rejected with the failing entry filter as live does. The
+        """Open the entry, or record it Rejected with the failing entry filter as live does; its
+        path through the rest of the day follows in `_session_paths`. The
         plan's `dip` is taken before the high, so a stop it reaches fills that day and it seeds
         the MAE."""
         instrument_id = str(row.instrument_id)
@@ -2500,10 +2542,9 @@ class _Run:
         if plan.at_close:
             return  # entered at the close: the day's path is behind it
         high = bar.high if plan.high is None else plan.high
-        if dip is not None and dip < price:
-            # From the entry down to the low: a stop it reaches fills at min(entry, stop).
-            self._down_leg(position, Bar(price, high, dip, bar.close), at + timedelta(seconds=1))
-        self._up_leg(position, price, high, day, at + timedelta(seconds=2))
+        # From the entry down to the low: a stop it reaches fills at min(entry, stop).
+        down = Bar(price, high, dip, bar.close) if dip is not None and dip < price else None
+        self.entered.append(_EntryPath(position, price, high, down, at))
 
     def _fund(self, day: date, at: datetime, position_id: uuid.UUID) -> None:
         """An overlap run's setup entry that took more than the free cash: the rotation sells

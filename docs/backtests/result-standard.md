@@ -627,7 +627,7 @@ the runs are compared exactly up to the session before its exit and reported div
 | The entry day's low before the break | max(low, min(open, level x (1 - ADR20/100))) (`entry_day_low_estimated`); after an open above the level the whole day's low comes after the fill, and a low-of-day stop is refused (`gap_over_no_intraday`) |
 | A stop gapped through | the open |
 | A stop raised on the way up | holds through that day's dip unless the close is below it (`ambiguous: optimistic`, the default; counted in `ambiguous_days`) |
-| A 5-minute entry | the LIMIT at the trigger bar's close fills only if a later 5-minute bar trades at or below it (a daily low no bar shows does not count; else skip `limit_not_reached`), never above the limit after slippage; after the trigger the low comes before the high |
+| A 5-minute entry | the LIMIT at the trigger bar's close fills only if a later 5-minute bar trades at or below it (a daily low no bar shows does not count; else skip `limit_not_reached`), never above the limit after slippage; the position's path starts at the bar that fills it (that bar's high only when it opened at or below the limit), and from there the low comes before the high |
 | Pre-open (EP) entries on daily bars | the EP estimate (`EP_ESTIMATE`) |
 | `volume_pace` | refused without 5-minute bars (`volume_pace_no_intraday`); on the full day's volume only under `volume_pace: full_day` (`volume_pace_on_full_day_volume`, audit fail) |
 | Close rules and close entries | the official close for live's pre-15:15 price (`close_rules_decided_on_official_close`); F&O expiry and index rebalance days tagged `auction_risk` (exits only) |
@@ -635,5 +635,6 @@ the runs are compared exactly up to the session before its exit and reported div
 | Suspension, delisting | no fill without a bar; the mark is the last close for 5 sessions, then 5% lower each; a delisting exits at its last close |
 | Rotation | fills at 09:20: the 09:15 bar's close, else the open moved by the median to 09:20 (`rotation_fills_0920_estimated_without_5m`) |
 | Slippage | a flat 20 bps against every fill, no spread or impact model; entries above 5% of ADV are flagged, not refused |
-| Settlement | a sale's proceeds fund buys at once, at 100%, whatever the order of the day's fills (no T+1 hold; a broker gives same-day credit for delivery sales but the run does not time it within the day) |
+| Settlement | a sale at the open funds the day's buys at once, at 100% (no T+1 hold); a sale later in the day funds the close entries and the next session |
+| Order within a day | exits at the open, rotation, the day's entries, then every position's path through the session: a stop or target hit after the open frees no slot or cash and steps no ladder or stop-out count for that day's intraday entries, even one that came later (the run does not time them against each other) |
 | Costs | the dated schedule, `costs.md` |
