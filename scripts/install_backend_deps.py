@@ -1,4 +1,4 @@
-"""Install backend dependencies into the repo-root venv.
+"""Install backend dependencies into the active venv, or the repo-root one.
 
 Usage (from repo root):
     python scripts/install_backend_deps.py
@@ -34,6 +34,9 @@ def lock_constraints() -> str:
 
 
 def venv_python() -> Path:
+    """The interpreter of the virtual environment this script runs in, else of the repo's."""
+    if sys.prefix != sys.base_prefix:
+        return Path(sys.executable)
     if sys.platform == "win32":
         return ROOT / "venv" / "Scripts" / "python.exe"
     return ROOT / "venv" / "bin" / "python"

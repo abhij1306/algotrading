@@ -12,7 +12,8 @@ backend_rel="$(rel_to "$file" "$root/backend")"
 frontend_rel="$(rel_to "$file" "$root/frontend")"
 root_rel="$(rel_to "$file" "$root")"
 
-# The repo venv: this worktree's, else the main checkout's (a worktree shares its venv).
+# The repo venv: this worktree's, else the main checkout's (a worktree shares its venv), else
+# the active one (a cloud container keeps it outside the repo).
 find_python() {
   local main base candidate
   main="$(git -C "$root" worktree list --porcelain | sed -n '1s/^worktree //p')"
@@ -21,6 +22,9 @@ find_python() {
       if [[ -x "$candidate" ]]; then printf '%s' "$candidate"; return 0; fi
     done
   done
+  if [[ -n "${VIRTUAL_ENV:-}" && -x "$VIRTUAL_ENV/bin/python" ]]; then
+    printf '%s' "$VIRTUAL_ENV/bin/python"; return 0
+  fi
   return 1
 }
 
