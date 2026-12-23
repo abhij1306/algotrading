@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Sequence
 from decimal import Decimal
 from fractions import Fraction
@@ -43,18 +44,26 @@ class SmaAboveParams(ParamModel):
         return self
 
 
-def _level(close: list[float | None], side: int | str) -> tuple[Decimal, int] | None:
+def close_sum(ctx: EvalContext, n: int, *, offset: int = 0) -> Decimal | None:
+    """`sma_sum` of the context's closes, each window summed once."""
+    key = (n, offset)
+    if key not in ctx.close_sums:
+        ctx.close_sums[key] = sma_sum(ctx.history.close, n, offset=offset)
+    return ctx.close_sums[key]
+
+
+def _level(ctx: EvalContext, side: int | str) -> tuple[Decimal, int] | None:
     """(sum, count) whose ratio is the close or the SMA of that length."""
     if side == "close":
+        close = ctx.history.close
         return None if not close or close[-1] is None else (dec(close[-1]), 1)
-    total = sma_sum(close, int(side))
+    total = close_sum(ctx, int(side))
     return None if total is None else (total, int(side))
 
 
 def sma_above(ctx: EvalContext, params: SmaAboveParams) -> CriterionResult:
     """HAT-CRIT-105: value(a) > value(b), strictly; null when either side lacks bars."""
-    close = ctx.history.close
-    left, right = _level(close, params.a), _level(close, params.b)
+    left, right = _level(ctx, params.a), _level(ctx, params.b)
     if left is None or right is None:
         return no_data()
     diff = float(left[0] / left[1] - right[0] / right[1])
@@ -68,9 +77,8 @@ class SmaRisingParams(ParamModel):
 
 def sma_rising(ctx: EvalContext, params: SmaRisingParams) -> CriterionResult:
     """HAT-CRIT-106: SMA(t) is higher than it was `lookback_days` sessions earlier."""
-    close = ctx.history.close
-    now = sma_sum(close, params.sma)
-    before = sma_sum(close, params.sma, offset=params.lookback_days)
+    now = close_sum(ctx, params.sma)
+    before = close_sum(ctx, params.sma, offset=params.lookback_days)
     if now is None or before is None:
         return no_data()
     return verdict(mean_gt(now, 1, before, 1), float((now - before) / params.sma), "not_rising")
@@ -139,14 +147,30 @@ class RsRankParams(ParamModel):
         return self
 
 
+# The last feature frame read and its rows by instrument: a scan hands every context one frame, so
+# a night builds the index once instead of filtering the frame per stock and rule.
+_indexed: tuple[pl.DataFrame, dict[str, int]] | None = None
+
+
+def _rows_of(frame: pl.DataFrame) -> dict[str, int]:
+    """The row of each instrument with exactly one row in `frame`."""
+    global _indexed
+    held = _indexed
+    if held is None or held[0] is not frame:
+        ids = frame["instrument_id"].to_list()
+        repeated = {i for i, n in Counter(ids).items() if n > 1}
+        held = _indexed = (frame, {i: n for n, i in enumerate(ids) if i not in repeated})
+    return held[1]
+
+
 def _universe_value(ctx: EvalContext, column: str) -> float | None:
     frame = ctx.universe
     if frame is None or column not in frame.columns:
         return None
-    row = frame.filter(pl.col("instrument_id") == ctx.instrument_id)
-    if row.height != 1:
+    row = _rows_of(frame).get(ctx.instrument_id)
+    if row is None:
         return None
-    value = row[column][0]
+    value = frame[column][row]
     return None if value is None or not math.isfinite(value) else float(value)
 
 
@@ -285,7 +309,7 @@ def ma_surf(ctx: EvalContext, params: MaSurfParams) -> CriterionResult:
     last_close = dec(close[-1])
     worst = Decimal(0)
     for length in params.mas:
-        total = sma_sum(close, length)
+        total = close_sum(ctx, length)
         if total is None or total <= 0:
             return no_data()
         distance = abs(last_close * length - total) * 100 / total

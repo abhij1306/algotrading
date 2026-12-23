@@ -204,21 +204,20 @@ class StopHistory(Protocol):
 @dataclass(frozen=True)
 class SeriesHistory:
     """A `StopHistory` over daily highs, lows and closes, oldest first. A missing value is None:
-    an ATR window holding one is unknown, and a missing low is not counted."""
+    an ATR window holding one is unknown, and a missing low is not counted. The values may be
+    floats (a bar frame's, an `EvalContext` history's): only the rows a read returns are made
+    exact, not the whole history."""
 
-    high: Sequence[Decimal | None]
-    low: Sequence[Decimal | None]
-    close: Sequence[Decimal | None]
-
-    @staticmethod
-    def of_floats(
-        high: Sequence[object], low: Sequence[object], close: Sequence[object]
-    ) -> SeriesHistory:
-        """From float columns (a bar frame's, an `EvalContext` history's), each value exact."""
-        return SeriesHistory(*([exact(v, floats=True) for v in col] for col in (high, low, close)))
+    high: Sequence[object]
+    low: Sequence[object]
+    close: Sequence[object]
 
     def atr(self, length: int) -> Decimal | None:
-        rows = list(zip(self.high, self.low, self.close, strict=True))[-(length + 1) :]
+        tails = [
+            [exact(v, floats=True) for v in col[-(length + 1) :]]
+            for col in (self.high, self.low, self.close)
+        ]
+        rows = list(zip(*tails, strict=True))
         known = [
             (h, lo, c) for h, lo, c in rows if h is not None and lo is not None and c is not None
         ]
@@ -228,7 +227,7 @@ class SeriesHistory:
         return mean_true_range(highs, lows, closes, length)
 
     def lows(self, count: int) -> Sequence[Decimal]:
-        return [v for v in self.low[-count:] if v is not None]
+        return [v for low in self.low[-count:] if (v := exact(low, floats=True)) is not None]
 
 
 def history_inputs(

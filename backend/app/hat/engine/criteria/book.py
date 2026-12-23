@@ -614,15 +614,10 @@ class Series:
 
 def series_of(ctx: EvalContext) -> Series | None:
     bars = ctx.history
-    if not len(bars) or any(v is None for v in (*bars.high, *bars.low, *bars.close)):
+    if not len(bars) or any(None in prices for prices in (bars.high, bars.low, bars.close)):
         return None
-    return Series(
-        bars.dates,
-        [float(v) for v in bars.high if v is not None],
-        [float(v) for v in bars.low if v is not None],
-        [float(v) for v in bars.close if v is not None],
-        list(bars.volume),
-    )
+    # the history's own lists (finite floats, `base._clean`): nothing changes them
+    return Series(bars.dates, bars.high, bars.low, bars.close, bars.volume)  # type: ignore[arg-type]
 
 
 def _base_cache(

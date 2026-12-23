@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import numbers
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation
+from functools import lru_cache
 
 __all__ = [
     "MONEY_PRECISION",
@@ -32,6 +33,7 @@ __all__ = [
     "dividend_credit",
     "NotExactError",
     "exact",
+    "float_decimal",
     "require_exact",
     "to_money",
 ]
@@ -45,6 +47,14 @@ ZERO = Decimal("0")
 class NotExactError(InvalidOperation, ValueError):
     """A value `require_exact` refused (an `InvalidOperation` and a `ValueError`, so a reader that
     already treats either as unreadable keeps doing so)."""
+
+
+@lru_cache(maxsize=1 << 18)
+def float_decimal(value: float) -> Decimal:
+    """What `exact(value, floats=True)` reads a finite, non-zero float as (0.0 and -0.0 are one
+    cache key), cached: a night's scan reads almost the same bars as the night before. An entry
+    is about 300 bytes, so the cache is at most some 80 MB."""
+    return Decimal(str(value))
 
 
 def exact(
