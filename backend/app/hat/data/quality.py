@@ -1,15 +1,16 @@
 """The nightly data-quality gate (HAT-DATA-060..065, HAT-DEC-I14).
 
 Four checks decide whether a day's data may be scanned: `coverage` (at least 99% of the active
-universe has a bar), `ohlc` (no fetched row broke a row check), `big_moves` (every move over 20%
-is explained by a stored corporate action or excluded from the day's scans) and `index_snapshot`
-(NIFTY 500 and India VIX are stored). The checks are pure functions; `gate_body` is the
-`quality.gate` job body for `run_job`. It writes one `hat_quality_check` row per check and, in
+universe listed by that day has a bar; 97% in a short special session such as Muhurat trading, in
+which more thin stocks go without a trade), `ohlc` (no fetched row broke a row check), `big_moves`
+(every move over 20% is explained by a stored corporate action or excluded from the day's scans) and
+`index_snapshot` (NIFTY 500 and India VIX are stored). The checks are pure functions; `gate_body` is
+the `quality.gate` job body for `run_job`. It writes one `hat_quality_check` row per check and, in
 the same transaction, hands the result to the `Verdict` hook `daily` wires
-(`daily.nightly.quality_verdict`): on a FAIL `quality.failed` and the data-health kill (bots
-take no entry; exits and stops go on), on a pass the clearing of that kill (HAT-RISK-063). A
-failed gate fails its job, so the steps that follow it do not run (HAT-OPS-021), and raises one
-alert through the `Notifier` protocol.
+(`daily.nightly.quality_verdict`): on a FAIL `quality.failed` and the data-health kill (bots take no
+entry; exits and stops go on), on a pass the clearing of that kill (HAT-RISK-063). A failed gate
+fails its job, so the steps that follow it do not run (HAT-OPS-021), and raises one alert through
+the `Notifier` protocol.
 
 The quarantine (PR 33, design review item 12): an unexplained mover does not fail the day. It is
 quarantined (`hat_quality_quarantine`, since the trade date), listed in the `big_moves` row's
@@ -25,7 +26,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -40,6 +41,7 @@ from ..models import (
     HatJobRun,
     HatQualityCheck,
     HatQualityQuarantine,
+    HatTradingCalendar,
 )
 from ..notify import LogNotifier, Notifier
 from ..ops.jobs import JobError, JobResult, RunStatus, SessionFactory
@@ -51,6 +53,8 @@ from .universe import active_members
 
 JOB_QUALITY = "quality.gate"
 COVERAGE_PERCENT = 99  # [A] HAT-DATA-060: at least 99% of the active universe
+SHORT_COVERAGE_PERCENT = 97  # [A] the same in a session shorter than `SHORT_SESSION`
+SHORT_SESSION = timedelta(hours=3)  # a Muhurat session is about an hour
 CHECK_COVERAGE = "coverage"
 CHECK_OHLC = "ohlc"
 CHECK_BIG_MOVES = "big_moves"
@@ -98,11 +102,19 @@ class GateResult:
         return [c.name for c in self.checks if not c.passed]
 
 
-def coverage_check(universe: int, stored: int) -> Check:
-    """FAIL iff stored / universe < 0.99, by exact integer arithmetic (HAT-DATA-060). An empty
-    universe cannot be covered."""
-    passed = universe >= 1 and stored * 100 >= universe * COVERAGE_PERCENT
-    return Check(CHECK_COVERAGE, passed, {"universe": universe, "stored": stored})
+def coverage_check(universe: int, stored: int, percent: int = COVERAGE_PERCENT) -> Check:
+    """FAIL iff stored / universe < `percent`, by exact integer arithmetic (HAT-DATA-060). An
+    empty universe cannot be covered."""
+    passed = universe >= 1 and stored * 100 >= universe * percent
+    detail = {"universe": universe, "stored": stored, "percent": percent}
+    return Check(CHECK_COVERAGE, passed, detail)
+
+
+def coverage_percent(open_at: datetime | None, close_at: datetime | None) -> int:
+    """The coverage a session needs: less when its recorded hours are those of a short one."""
+    if open_at is None or close_at is None or close_at - open_at >= SHORT_SESSION:
+        return COVERAGE_PERCENT
+    return SHORT_COVERAGE_PERCENT
 
 
 def ohlc_check(violations: int) -> Check:
@@ -153,11 +165,12 @@ def evaluate(
     explained: Collection[object],
     excluded: Collection[object],
     index_names: Iterable[str],
+    percent: int = COVERAGE_PERCENT,
 ) -> GateResult:
     """All four checks, always in the order of `CHECK_NAMES`: a missing check is never a pass."""
     return GateResult(
         (
-            coverage_check(universe, stored),
+            coverage_check(universe, stored, percent),
             ohlc_check(violations),
             big_moves_check(moved, explained, excluded, universe),
             index_snapshot_check(index_names),
@@ -273,7 +286,7 @@ def gate_inputs(
 ) -> dict[str, Any]:
     """What `evaluate` needs, read from the universe, the day's stored bars, the corporate
     actions and the index rows."""
-    members = {str(m.instrument_id) for m in active_members(session)}
+    members = {str(m.instrument_id) for m in active_members(session, listed_by=trade_date)}
     frame = store.read_bars(trade_date)
     rows = [
         (r["instrument_id"], r["close"], r["prev_close"])
@@ -288,7 +301,13 @@ def gate_inputs(
             )
         )
     }
+    hours = session.execute(
+        select(HatTradingCalendar.open_at, HatTradingCalendar.close_at).where(
+            HatTradingCalendar.day == trade_date
+        )
+    ).first()
     return {
+        "percent": coverage_percent(*hours) if hours else COVERAGE_PERCENT,
         "universe": len(members),
         "stored": len({r[0] for r in rows} & members),
         "violations": int(summary.get("violations", 0)),
