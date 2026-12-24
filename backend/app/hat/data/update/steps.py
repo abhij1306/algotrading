@@ -501,7 +501,8 @@ def ca(ctx: Context) -> Done:
     `corporate_action.unchecked`, to the log here). With the web off a session runs only once
     the owner handed over its PR archive (`manual` names the rest, the later sessions waiting
     for the first); the change lists are read when handed over, else the stored lineage
-    stands."""
+    stands.
+    After the sessions the quarantined movers' actions are asked again (`_mover_actions`)."""
     from ...daily.nightly import CA_ADJUST, INGEST_NIGHTLY
     from ...daily.nightly_ca import CaAdjust
     from . import hand
@@ -514,7 +515,9 @@ def ca(ctx: Context) -> Done:
     ]
     if web():
         deps = _nightly_deps(ctx, _web_sources())
-        return _each_session(ctx, CA_ADJUST, days, lambda day: lambda: CaAdjust(deps).run(day))
+        done = _each_session(ctx, CA_ADJUST, days, lambda day: lambda: CaAdjust(deps).run(day))
+        _mover_actions(ctx, deps)
+        return done
     archives = {d: hand.find(ctx.root, hand.pr_archive(d).name) for d in days}
     ready = ready_prefix(days, {d for d, path in archives.items() if path is not None})
     changes = [hand.find(ctx.root, f.name) for f in (hand.SYMBOL_CHANGES, hand.NAME_CHANGES)]
@@ -522,6 +525,7 @@ def ca(ctx: Context) -> Done:
     deps = _nightly_deps(ctx, sources)
     done = _each_session(ctx, CA_ADJUST, ready, lambda day: lambda: CaAdjust(deps).run(day))
     _retire(ctx, ca_used(changes, [archives[d] for d in ready]))
+    _mover_actions(ctx, deps)
     waiting = days[len(ready) :]
     if waiting:
         files = [hand.pr_archive(d) for d in waiting]
@@ -530,6 +534,21 @@ def ca(ctx: Context) -> Done:
         note += f" {hand.NAME_CHANGES.url})"
         raise StepManual(hand.manual("ca", files, note), done.last_good)
     return done
+
+
+def _mover_actions(ctx: Context, deps) -> None:  # noqa: ANN001 - NightlyDeps, imported late
+    """Look up and store the splits and bonuses of the stocks `quality` quarantined, also when
+    `ca.adjust` already ran for every session (a gate that passed only on a later run): the
+    ingest asks for no action of bars that were already stored, so `features`, next, would read
+    an unadjusted split. A failed lookup fails the step, and `features` waits."""
+    from ...daily.nightly import CA_ADJUST
+    from ...daily.nightly_ca import CaAdjust
+
+    if ctx.dry_run:
+        return
+    failed = CaAdjust(deps).quarantine_actions()
+    if failed:
+        raise StepError(f"no answer on the actions of {', '.join(failed)}", _last_job(CA_ADJUST))
 
 
 def ca_used(changes: Sequence[Path | None], archives: Sequence[Path]) -> list[Path]:

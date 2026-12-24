@@ -103,7 +103,7 @@ class CaAdjust:
             logger.exception("trade dividend restatement failed")
             self.deps.notifier.alert(ALERT_TRADE_DIVIDENDS_STALE, day, {})
         try:
-            self._quarantine_actions()
+            self.quarantine_actions()
         except Exception:
             logger.exception("quarantine corporate-action lookup failed")
         self._refresh_lineage(day)
@@ -284,11 +284,15 @@ class CaAdjust:
                 {"symbol": m.symbol, "isin": m.isin, "ex_date": m.ex_date.isoformat()},
             )
 
-    def _quarantine_actions(self) -> None:
+    def quarantine_actions(self) -> list[str]:
+        """Ask again for the actions of every quarantined instrument on its `since` date and store
+        them, so the adjusted prices the features read hold the split that made it move. The symbols
+        whose lookup failed."""
         with self.deps.data_session_factory() as session:
             rows = open_quarantines(session)
         if not rows:
-            return
+            return []
+        failed: list[str] = []
         client = mcp_client(self.deps)
         for since in sorted({r.since for r in rows}):
             instruments = {r.symbol: r.instrument_id for r in rows if r.since == since}
@@ -296,6 +300,7 @@ class CaAdjust:
             stored = store_actions(
                 self.deps.data_session_factory, found.records, (self.deps.notifier, since)
             )
+            failed += found.failed
             logger.info(
                 "quarantine actions of %s: %d stored, %d lookups failed, %d conflicts",
                 since,
@@ -303,3 +308,4 @@ class CaAdjust:
                 len(found.failed),
                 len(stored.conflicts),
             )
+        return failed
