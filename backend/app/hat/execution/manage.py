@@ -56,7 +56,8 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Callable, Collection
+from collections import defaultdict
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -74,6 +75,7 @@ from ..engine.botlock import lock_bot
 from ..engine.rescale import pending_actions, unhandled_actions
 from ..events import record
 from ..models import (
+    HatFill,
     HatInstrument,
     HatOrder,
     HatPosition,
@@ -88,7 +90,7 @@ from ..risk.sessions import (
     is_trading_day,
 )
 from ..time import IST, as_utc, day_bounds, trade_date_of
-from .broker import BrokerOrder, BrokerUnavailableError, HatBroker, OrderType, Side
+from .broker import BrokerOrder, BrokerTrade, BrokerUnavailableError, HatBroker, OrderType, Side
 from .fills import ALERT_SALE_UNFILLED, FillSync, SaleBand, SyncReport
 from .gtt_upkeep import GttUpkeep
 from .guard import ExecutionGuard
@@ -886,6 +888,7 @@ class TradeManager:
         try:
             held = broker_quantities(self._broker.positions(), self._broker.holdings())
             orders = list(self._broker.orders())  # after them, so it shows every sale they count
+            trades = list(self._broker.trades())
         except BrokerUnavailableError:
             logger.warning("holdings unreadable: lost sales of an earlier session wait")
             return False
@@ -913,6 +916,7 @@ class TradeManager:
             self._baseline_unknown(position, rows, now)
             return False
         own = max(0, held.get(symbol, 0) - int(others or 0) - baseline)
+        orders = self._unattributed(session, orders, trades)
         tags = {order.tag for order in orders if order.tag}
         hat_orders = session.scalars(select(HatOrder).where(HatOrder.tag.in_(tags))).all()
         if symbol in unbooked_symbols(session, orders, hat_orders):
@@ -976,6 +980,26 @@ class TradeManager:
             },
         )
         return True
+
+    @staticmethod
+    def _unattributed(
+        session: Session, orders: Iterable[BrokerOrder], trades: Iterable[BrokerTrade]
+    ) -> list[BrokerOrder]:
+        """`orders` without the untagged ones whose every share is in HAT's fills, by the trade
+        book: the sales of HAT's own GTTs, which carry no tag of an order row."""
+        order_of = {trade.trade_id: trade.order_id for trade in trades}
+        booked: dict[str, int] = defaultdict(int)
+        for trade_id, qty in session.execute(
+            select(HatFill.broker_trade_id, HatFill.qty).where(
+                HatFill.broker_trade_id.in_(order_of)
+            )
+        ):
+            booked[order_of[trade_id]] += qty
+        return [
+            order
+            for order in orders
+            if order.tag is not None or booked[order.order_id] != order.filled_qty
+        ]
 
     def _others_unseen(
         self, session: Session, position: HatPosition, account_id: uuid.UUID | None, now: datetime
