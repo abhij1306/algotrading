@@ -4,8 +4,8 @@ Four checks decide whether a day's data may be scanned: `coverage` (at least 99%
 universe listed by that day has a bar; 97% in a short special session such as Muhurat trading, in
 which more thin stocks go without a trade), `ohlc` (no fetched row broke a row check), `big_moves`
 (every move over 20% is explained by a stored corporate action or excluded from the day's scans)
-and `index_snapshot` (NIFTY 500 and India VIX are stored). The checks are pure functions; `gate_body` is the
-`quality.gate` job body for `run_job`. It writes one `hat_quality_check` row per check and, in
+and `index_snapshot` (NIFTY 500 and India VIX are stored). The checks are pure functions;
+`gate_body` is the `quality.gate` job body for `run_job`. It writes one `hat_quality_check` row per check and, in
 the same transaction, hands the result to the `Verdict` hook `daily` wires
 (`daily.nightly.quality_verdict`): on a FAIL `quality.failed` and the data-health kill (bots
 take no entry; exits and stops go on), on a pass the clearing of that kill (HAT-RISK-063). A
