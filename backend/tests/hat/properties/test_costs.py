@@ -198,7 +198,8 @@ def test_cash_bound_fills_refuse_an_overdraw() -> None:
         (date(2017, 7, 1), date(2017, 7, 1)),
         (date(2024, 9, 30), date(2024, 4, 1)),
         (date(2024, 10, 1), date(2024, 10, 1)),
-        (date(2026, 10, 23), date(2024, 10, 1)),
+        (date(2026, 2, 28), date(2024, 10, 1)),
+        (date(2026, 10, 23), date(2026, 3, 1)),
     ],
 )
 def test_schedule_picks_the_file_in_force(day: date, effective_from: date) -> None:
@@ -206,7 +207,7 @@ def test_schedule_picks_the_file_in_force(day: date, effective_from: date) -> No
     assert load_cost_schedule().on(day).effective_from == effective_from
 
 
-@pytest.mark.parametrize("version", ["cnc-delivery-1", "cnc-delivery-2"])
+@pytest.mark.parametrize("version", ["cnc-delivery-1", "cnc-delivery-2", "cnc-delivery-3"])
 @pytest.mark.parametrize(
     ("day", "effective_from", "stt", "tax"),
     [
@@ -233,7 +234,7 @@ def test_schedule_refuses_a_day_before_its_first_file_and_records_the_window() -
     with pytest.raises(CostError, match="cost_no_schedule"):
         schedule.on(before)
     recorded = schedule.to_json(date(2020, 5, 4), date(2021, 2, 1))
-    assert recorded["version"] == "cnc-delivery-2"
+    assert recorded["version"] == "cnc-delivery-3"
     assert [s["effective_from"] for s in recorded["schedules"]] == [
         "2019-04-01",
         "2020-06-01",
@@ -247,12 +248,18 @@ def test_schedule_refuses_a_day_before_its_first_file_and_records_the_window() -
 @pytest.mark.parametrize(
     ("day", "side", "price", "want"),
     [
-        # 100 x 500 = 50,000 on 2025-01-10: STT 50.00, stamp 7.50, NSE 0.00297% 1.485 -> 1.49,
-        # SEBI 0.05, IPFT 0.05, GST 18% of 1.59 = 0.2862 -> 0.29
-        (date(2025, 1, 10), "buy", D(500), D("59.38")),
-        # 100 x 550 = 55,000: STT 55.00, NSE 1.6335 -> 1.63, SEBI 0.055 -> 0.06, IPFT 0.06,
-        # GST 18% of 1.75 = 0.315 -> 0.32, DP 14.75
-        (date(2025, 1, 10), "sell", D(550), D("71.82")),
+        # 100 x 500 = 50,000 on 2025-01-10: brokerage min(150, 20) 20.00, STT 50.00, stamp 7.50,
+        # NSE 0.00297% 1.485 -> 1.49, SEBI 0.05, IPFT 0.05, GST 18% of 21.59 = 3.8862 -> 3.89
+        (date(2025, 1, 10), "buy", D(500), D("82.98")),
+        # 100 x 550 = 55,000: brokerage 20.00, STT 55.00, NSE 1.6335 -> 1.63, SEBI 0.055 -> 0.06,
+        # IPFT 0.06, GST 18% of 21.75 = 3.915 -> 3.92, DP 14.75
+        (date(2025, 1, 10), "sell", D(550), D("95.42")),
+        # 100 x 50 = 5,000: brokerage 0.3% 15.00 (under the cap), STT 5.00, stamp 0.75, NSE 0.15,
+        # SEBI 0.005 -> 0.01, IPFT 0.01, GST 18% of 15.17 = 2.7306 -> 2.73
+        (date(2025, 1, 10), "buy", D(50), D("23.65")),
+        # 50,000 on 2026-04-01: as 2025 but NSE 0.0030699% 1.53495 -> 1.53, IPFT 0.00005 -> 0,
+        # GST 18% of 21.58 = 3.8844 -> 3.88
+        (date(2026, 4, 1), "buy", D(500), D("82.96")),
         # 2016-03-01: STT 55.00, Maharashtra stamp 0.01% 5.50 on the sell too, NSE 0.00325%
         # 1.7875 -> 1.79, SEBI Rs 20/cr 0.11 (no tax), service tax 14.5% of 1.79 = 0.25955
         # -> 0.26, DP 17.75 (Rs 15.50 + 14.5%)
@@ -294,6 +301,6 @@ def test_a_limit_buy_never_fills_above_its_limit() -> None:
     capped = fills.within(D(10**7), D(500))
     price, fees = capped.fill("buy", 100, D(500), DAY)
     assert (
-        (price, fees) == fills.fill("buy", 100, D(500), DAY, limit=D(500)) == (D(500), D("59.38"))
+        (price, fees) == fills.fill("buy", 100, D(500), DAY, limit=D(500)) == (D(500), D("82.98"))
     )
     assert capped.fill("sell", 100, D(500), DAY)[0] == D("499.0000")

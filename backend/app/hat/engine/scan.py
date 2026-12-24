@@ -38,7 +38,7 @@ from typing import Any
 import polars as pl
 
 from ..data.features import eligible_rs
-from ..data.ticks import scaled_tick, tick_for_date
+from ..data.ticks import reference_close, scaled_tick, tick_size
 from ..money import exact
 from .criteria import CONTRACTION_LOW, PIVOT, EvalContext, evaluate
 from .criteria import book as book_criterion
@@ -348,9 +348,7 @@ def _planned_stop(
     if isinstance(rule, StopBelowFinalContractionLow) and contraction_low is None:
         return None
     history = ctx.history
-    atr, swing = history_inputs(
-        rule, SeriesHistory.of_floats(history.high, history.low, history.close)
-    )
+    atr, swing = history_inputs(rule, SeriesHistory(history.high, history.low, history.close))
     plan = plan_stop_at_pivot(
         rule,
         StopInputs(
@@ -368,8 +366,9 @@ def next_session_tick(ctx: EvalContext) -> Decimal | None:
     is picked from the raw closes, as NSE sets it, and read in the units of the adjusted bars
     the stop is priced on (`ticks.scaled_tick`; the NSE tick itself on a live scan)."""
     history = ctx.history
-    closes = [None if c is None else exact(c, floats=True) for c in history.raw_close]
-    tick = tick_for_date(history.dates, closes, ctx.as_of + timedelta(days=1))
+    # the one close the tick is set from, made exact (not the whole history's)
+    close = reference_close(history.dates, history.raw_close, ctx.as_of + timedelta(days=1))  # type: ignore[arg-type]
+    tick = None if close is None else tick_size(exact(close, floats=True))
     if tick is None:
         return None
     adjusted, raw = history.close[-1], history.raw_close[-1]

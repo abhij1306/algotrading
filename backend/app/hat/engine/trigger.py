@@ -223,7 +223,7 @@ def daily_inputs(
         (None, ())
         if stop is None or not prior.height
         else history_inputs(
-            stop, SeriesHistory.of_floats(*(prior[c].to_list() for c in ("high", "low", "close")))
+            stop, SeriesHistory(*(prior[c].to_list() for c in ("high", "low", "close")))
         )
     )
     return DailyInputs(

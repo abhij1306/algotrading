@@ -23,7 +23,7 @@ def instrument_symbols(session: Session, ids: Iterable[uuid.UUID]) -> dict[uuid.
     rows = session.execute(
         select(HatInstrument.id, HatInstrument.symbol).where(HatInstrument.id.in_(wanted))
     ).tuples()
-    return dict(rows)
+    return dict(rows.all())
 
 
 def instruments_named(session: Session, symbols: Iterable[str]) -> dict[uuid.UUID, str]:
@@ -34,4 +34,4 @@ def instruments_named(session: Session, symbols: Iterable[str]) -> dict[uuid.UUI
     rows = session.execute(
         select(HatInstrument.id, HatInstrument.symbol).where(HatInstrument.symbol.in_(wanted))
     ).tuples()
-    return dict(rows)
+    return dict(rows.all())

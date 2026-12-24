@@ -17,16 +17,17 @@ import copy
 import math
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
+import numpy as np
 import polars as pl
 from pydantic import BaseModel, ConfigDict
 
-from ...data.series_break import segment_start
-from ...money import require_exact
+from ...data.series_break import SERIES_BREAK_DAYS, segment_start
+from ...money import float_decimal, require_exact
 
 Stage = Literal["universe", "setup", "trigger", "entry_filter"]
 STAGES: tuple[str, ...] = ("universe", "setup", "trigger", "entry_filter")
@@ -43,6 +44,8 @@ class ParamModel(BaseModel):
 
 def dec(value: float | int | Decimal) -> Decimal:
     """The decimal a number's shortest text names (exact for any price on a paise grid)."""
+    if type(value) is float and value and math.isfinite(value):
+        return float_decimal(value)  # what `money.exact` reads it as (a zero keeps its sign there)
     return require_exact(value, "criterion input", floats=True)
 
 
@@ -102,23 +105,50 @@ EMPTY_BARS = Bars([], [], [], [], [], [], [])
 BAR_FIELDS = ("high", "low", "close", "volume", "traded_value", "raw_close")
 
 
-def _clean(values: Sequence[float | None]) -> list[float | None]:
-    return [float(v) if v is not None and math.isfinite(v) else None for v in values]
+def _clean(column: pl.Series) -> list[float | None]:
+    """The column as floats, None for a null, NaN or infinite value."""
+    values = column.cast(pl.Float64).to_list()
+    if None not in values and all(map(math.isfinite, values)):
+        return values
+    return [v if v is not None and math.isfinite(v) else None for v in values]
 
 
 def _bars(frame: pl.DataFrame) -> Bars:
     columns = {
-        name: _clean(frame[name].cast(pl.Float64).to_list())
-        if name in frame.columns
-        else [None] * frame.height
+        name: _clean(frame[name]) if name in frame.columns else [None] * frame.height
         for name in BAR_FIELDS
     }
     return Bars(frame["date"].to_list(), **columns)
 
 
+_EPOCH = date(1970, 1, 1)  # polars' Date is days since this day
+
+
+def _days(frame: pl.DataFrame) -> np.ndarray | None:
+    """The rows' dates as days since `_EPOCH`; None for another date type or a null."""
+    dates = frame["date"]
+    if dates.dtype != pl.Date or dates.null_count():
+        return None
+    return dates.cast(pl.Int32).to_numpy()
+
+
 def _since_break(frame: pl.DataFrame, until: date | None = None) -> pl.DataFrame:
     """The rows of `frame` (sorted by date) in the series of its last row, or of `until`."""
+    days = _days(frame) if until is None else None
+    if days is not None and not (np.diff(days) > SERIES_BREAK_DAYS).any():
+        return frame  # no break, as almost always
     return frame.slice(segment_start(frame["date"].to_list(), until))
+
+
+def _through(frame: pl.DataFrame, day: date) -> pl.DataFrame:
+    """The rows of `frame` dated on or before `day`, sorted by date: `frame` itself when it is
+    already that, as the scan's bars are (a filter and a sort per instrument and night cost more
+    than most criteria)."""
+    days = _days(frame)
+    if days is not None and len(days) and days[-1] <= (day - _EPOCH).days:
+        if (days[1:] > days[:-1]).all():
+            return frame
+    return frame.filter(pl.col("date") <= day).sort("date")
 
 
 # What `EvalContext.rules` holds: the buffer under the final contraction's low of the
@@ -164,6 +194,11 @@ class EvalContext:
     # The bars read so far, shared by the `with_levels` copies (not an init field, so
     # `dataclasses.replace` with other bars starts empty).
     _read: dict[str, Bars] = field(default_factory=dict, init=False, repr=False)
+    # The sums of `history` closes computed so far by (sessions, offset), shared the same way
+    # (`setup.close_sum`): a trend template reads the same few averages in every check.
+    close_sums: dict[tuple[int, int], Decimal | None] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def with_levels(self, levels: Mapping[str, float]) -> EvalContext:
         """A copy reading `levels` and sharing the bars read by either (this one is unchanged,
@@ -186,7 +221,7 @@ class EvalContext:
         (`series_break`), sorted by date; empty without a bar on `as_of` itself (an instrument
         that did not trade that day has no features for it either)."""
         if "history" not in self._read:
-            frame = self.bars.filter(pl.col("date") <= self.as_of).sort("date")
+            frame = _through(self.bars, self.as_of)
             if frame.is_empty() or frame["date"][-1] != self.as_of:
                 self._read["history"] = EMPTY_BARS
             else:
@@ -198,7 +233,7 @@ class EvalContext:
         """The bars dated strictly before `as_of` (live criteria read the previous session),
         since the last series break; empty when `as_of` itself starts a new series."""
         if "previous" not in self._read:
-            frame = self.bars.filter(pl.col("date") < self.as_of).sort("date")
+            frame = _through(self.bars, self.as_of - timedelta(days=1))
             self._read["previous"] = _bars(_since_break(frame, self.as_of))
         return self._read["previous"]
 

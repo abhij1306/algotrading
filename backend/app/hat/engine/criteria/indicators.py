@@ -20,9 +20,9 @@ def last(values: Sequence[float | None], n: int, *, offset: int = 0) -> list[flo
     if n < 1 or end < n or offset < 0:
         return None
     chunk = values[end - n : end]
-    if any(v is None for v in chunk):
+    if None in chunk:
         return None
-    return [float(v) for v in chunk if v is not None]
+    return list(map(float, chunk))
 
 
 def dsum(values: Sequence[float]) -> Decimal:
@@ -37,9 +37,9 @@ def sma_sum(values: Sequence[float | Decimal | None], n: int, *, offset: int = 0
     if n < 1 or offset < 0 or end < n:
         return None
     chunk = values[end - n : end]
-    if any(v is None or not math.isfinite(v) for v in chunk):
+    if None in chunk or not all(map(math.isfinite, chunk)):
         return None
-    return sum((dec(v) for v in chunk if v is not None), Decimal(0))
+    return sum(map(dec, chunk), Decimal(0))
 
 
 def sma(values: Sequence[float | Decimal | None], n: int) -> Decimal | None:

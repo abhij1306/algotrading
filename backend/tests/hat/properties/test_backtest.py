@@ -46,6 +46,7 @@ from app.hat.backtest.fills import (
 )
 from app.hat.backtest.intraday import (
     EP_ESTIMATE,
+    after_limit_fill,
     after_trigger,
     lacks_refused,
     on_basis,
@@ -238,6 +239,27 @@ def test_after_trigger() -> None:
     # whether a LIMIT filled reads only what traded after it: never the day low the bars miss
     assert traded_low_after(bars, at) == D(102)
     assert traded_low_after(bars, bars[2].final_at) is None
+
+
+def test_after_limit_fill() -> None:
+    """A LIMIT's path starts at the bar that fills it: a high made before the price came back to
+    the limit is never the position's. The fill bar's high counts only when it opened at or below
+    the limit, else only its close does."""
+    start = datetime(2024, 3, 1, 9, 15, tzinfo=IST)
+
+    def bar(n: int, o: str, h: str, low: str, c: str) -> Bar5m:
+        return Bar5m("X", start + timedelta(minutes=5 * n), D(o), D(h), D(low), D(c), 100)
+
+    trigger = bar(0, "100", "102", "100", "102")
+    ran = bar(1, "103", "115", "103", "114")
+    back = bar(2, "114", "114", "101", "101.5")
+    last = bar(3, "101.5", "103", "100", "100")
+    at = trigger.final_at
+    assert after_limit_fill((trigger, ran, back, last), at, D(102), D(100)) == (D(100), D(103))
+    assert after_limit_fill((trigger, ran, back), at, D(102), D(100)) == (D(101), D("101.5"))
+    assert after_limit_fill((trigger, last), at, D(102), D(100)) == (D(100), D(103))
+    assert after_limit_fill((trigger, last), at, D(102), D(99)) == (D(99), D(103))  # missed low
+    assert after_limit_fill((trigger, ran), at, D(102), D(100)) == (None, None)
 
 
 def test_on_basis() -> None:

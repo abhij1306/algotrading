@@ -68,6 +68,7 @@ __all__ = [
     "NO_CATALYST_MODE",
     "EpEstimate",
     "EpTrace",
+    "after_limit_fill",
     "after_trigger",
     "bar_ticks",
     "traded_low_after",
@@ -391,3 +392,23 @@ def after_trigger(
     if day_low < min((b.low for b in bars), default=day_low):
         lows.append(day_low)
     return min(lows, default=None), max((b.high for b in later), default=None)
+
+
+def after_limit_fill(
+    bars: Sequence[Bar], at: datetime, limit: Decimal, day_low: Decimal
+) -> tuple[Decimal | None, Decimal | None]:
+    """`after_trigger` for a LIMIT at `limit` resting since the trigger bar that finished at `at`:
+    (the lowest low, the highest high) from its fill on, the first later bar that trades at or
+    below it; None where no bar does. The fill bar's own high counts only when it opened at or
+    below the limit (filled at its open): otherwise the price came down to the limit after that
+    high, and only the bar's close is known to follow the fill."""
+    later = [b for b in bars if b.start >= at - BAR_FINAL_LAG]
+    n = next((n for n, b in enumerate(later) if b.low <= limit), None)
+    if n is None:
+        return None, None
+    filled, rest = later[n], later[n + 1 :]
+    lows = [filled.low, *(b.low for b in rest)]
+    if day_low < min(b.low for b in bars):
+        lows.append(day_low)
+    first_high = filled.high if filled.open <= limit else filled.close
+    return min(lows), max([first_high, *(b.high for b in rest)])

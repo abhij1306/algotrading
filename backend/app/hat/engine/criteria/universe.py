@@ -42,7 +42,8 @@ def min_turnover(ctx: EvalContext, params: MinTurnoverParams) -> CriterionResult
     """HAT-CRIT-101: the mean traded value of the last `days` sessions is at least `inr_cr` crore
     (traded value, or close x volume where it is null)."""
     bars = ctx.history
-    window = last(traded_values(bars.traded_value, bars.close, bars.volume), params.days)
+    n = params.days  # only the window's rows are read
+    window = last(traded_values(bars.traded_value[-n:], bars.close[-n:], bars.volume[-n:]), n)
     if window is None:
         return no_data()
     total = dsum(window)

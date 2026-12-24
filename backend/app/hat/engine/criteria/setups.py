@@ -54,7 +54,6 @@ from functools import cache
 from typing import Any, ClassVar
 
 import numpy as np
-import polars as pl
 from pydantic import Field, model_validator
 
 from .base import (
@@ -677,10 +676,10 @@ def listed_sessions(ctx: EvalContext) -> int | None:
     first bar is on or before the calendar's first session (listed before the window, so no
     recent listing) or there is no calendar."""
     calendar = ctx.calendar
-    dates = ctx.bars.filter(pl.col("date") <= ctx.as_of)["date"]
-    if not calendar or dates.is_empty() or dates.min() <= calendar[0]:
+    first = ctx.bars["date"].min()
+    if not calendar or first is None or first > ctx.as_of or first <= calendar[0]:
         return None
-    return len(calendar) - bisect_left(calendar, dates.min())
+    return len(calendar) - bisect_left(calendar, first)
 
 
 def book_primary_base(ctx: EvalContext, params: BookPrimaryBaseParams) -> CriterionResult:
