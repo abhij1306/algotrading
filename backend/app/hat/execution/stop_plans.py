@@ -26,7 +26,7 @@ from enum import StrEnum
 from typing import overload
 
 from ..models import HatOrder
-from ..time import as_utc
+from ..time import as_utc, trade_date_of
 from .broker import BrokerOrder, Side
 from .position_desk import LOST_ANSWER_SETTLE
 
@@ -42,6 +42,7 @@ __all__ = [
     "ProtectStep",
     "VerifyStep",
     "broker_trigger",
+    "day_order_unseen",
     "gtt_child",
     "live_gtts",
     "lost",
@@ -134,6 +135,22 @@ def lost(row: HatOrder) -> bool:
     """The stop was sent and its answer lost (or the process stopped mid-send)."""
     return row.broker_order_id is None and (
         row.status == "unconfirmed" or (row.status == "pending" and row.placed_at is not None)
+    )
+
+
+def day_order_unseen(row: HatOrder, shown: Collection[str], now: datetime) -> bool:
+    """The day stop or sale `row`, live on HAT's book, was sent on an earlier trade date and a good
+    read of today's order book (`shown`: its order ids) does not hold it: HAT never saw how it
+    ended. A DAY order cannot still rest, so it protects and holds back nothing; whether it sold is
+    read from the holdings (`TradeManager._settle_earlier`). A GTT outlives its day and is checked
+    against the GTT book instead."""
+    return (
+        row.purpose != STOP_GTT
+        and row.status in LIVE
+        and row.broker_order_id is not None
+        and row.placed_at is not None
+        and trade_date_of(as_utc(row.placed_at)) < trade_date_of(now)
+        and row.broker_order_id not in shown
     )
 
 

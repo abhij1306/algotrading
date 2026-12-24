@@ -574,6 +574,9 @@ Fyers' reply fields here are assumed from its documentation until read on the li
   `equity_unavailable`.
 - Stop-to-market: a sale over a day stop shows the stop cancelled in the order book before the
   market sale, within the bounded wait (`stop.cancel_unacked` otherwise).
+- The morning after a stop or sale: by 08:40 the holdings count the last session's sales and
+  purchases (T1 included), and the order book no longer shows its orders. HAT reads an earlier
+  session's unseen order from them.
 - The market-price-protection fixture and `onboard-account` against the live account.
 
 ### Switching the order broker
@@ -805,7 +808,12 @@ list-timers hat-watch.timer`, `journalctl --user -u hat-watch`.
 - **`gtt.missing`, `gtt.unverified`, `gtt.swap_failed`, `stop.not_placed`:** every real position
   needs one GTT at its stop (Fyers GTT page vs `/positions`). A position unprotected overnight is
   an incident: decide on `/flatten`. `gtt.missing` and `gtt.unverified` come once a day per
-  position and reason. `stop.not_placed` and `stop.not_moved` come once a day per
+  position and reason; `gtt.missing` with `day_stop_ended` means the intraday stop ended while HAT
+  was not reading the book, and a new stop was asked for. `stop.not_placed` with
+  `earlier_order_unsettled` means the position has no stop: the holdings could not be read, or
+  HAT cannot tell its shares from yours (see `sale.settled_from_holdings`), a trade of the symbol
+  today is not in HAT's fills, two positions of the symbol may each have sold (book the sale from
+  the contract note with `resolve-sale`), or a corporate action waits. `stop.not_placed` and `stop.not_moved` come once a day per
   position and reason while each sync keeps trying. **`stop.would_move_down`:** the position's
   stop is below its resting broker stop, which only rises, so the broker stop stays where it is
   (still protective); the stored stop or tick is wrong: a bug to report.
@@ -822,13 +830,18 @@ list-timers hat-watch.timer`, `journalctl --user -u hat-watch`.
   raised, so its exit rules (trailing stop, MA, target, time) are off and only its resting broker
   stop protects it; the other positions' exits run. Read the log for the cause; decide on
   `/flatten` for a real position.
-- **`sale.unfilled`:** check the book and band; decide on `/flatten` or a sale at Fyers.
+- **`sale.unfilled`:** check the book and band; decide on a sale at Fyers. `sale_resting`: the
+  market sale rests unfilled and nothing else sells those shares while it does (with
+  `HAT_MPP_RESEND` off HAT leaves it; `/flatten` waits for it too): cancel it at Fyers to have
+  HAT sell again, or change it there. `lower_circuit_locked`: leave it, since it keeps its place
+  in the queue for a buyer.
   **`sale.settled_from_holdings`:** those shares' price is missing from P&L. Outside market
   hours, book it from the contract note: `$ADMIN resolve-sale --tag <sale tag> --qty <n> --price
   <p> --at <trade time> --note <contract note no.> [--fees <rs>]`; an emptied position then
   closes with its proceeds. `baseline: unknown` means HAT could not tell your own shares of the
-  symbol from its own: it refuses every sale of the position until you book that sale with
-  `resolve-sale` (the contract note's quantity; `--qty 0` when it shows no fill, which ends the
+  symbol from its own: it refuses every sale and new stop of the position until you book that sale
+  (or day stop) with `resolve-sale` (the contract note's quantity; `--qty 0` when it shows no fill,
+  which ends the
   sale so the exit sells again).
 - **`entry.unresolved`:** URGENT, once per entry. An entry of an earlier session whose answer
   was lost may have filled: the account holds `held` shares of the symbol that no HAT position
@@ -846,7 +859,11 @@ list-timers hat-watch.timer`, `journalctl --user -u hat-watch`.
   a drawdown kill re-armed while still 10% under it trips again at the next mark (`/resume`
   does not lift a kill; data-health kills clear themselves). `/flatten` and Confirm
   trips the account kill, cancels the working entries and sells every real position; `/arm`
-  lifts the kill. With the market closed it still trips the kill but sells nothing and queues
+  lifts the kill. A position another sale is working on, or whose sale was refused, is counted
+  as not sent yet and tried again every minute until 15:15; what is still open then is alerted
+  (`exit.not_placed`, `flatten_unfinished`), so you can still sell it at Fyers before the close,
+  and needs a new `/flatten` the next day. With the
+  market closed it still trips the kill but sells nothing and queues
   nothing: send `/flatten` again in the session.
 - **`exit.close_gap`:** weekly in shadow, `select payload from hat_event where event_type =
   'exit.close_gap' order by created_at desc limit 50;`; change the exit rule if biased.

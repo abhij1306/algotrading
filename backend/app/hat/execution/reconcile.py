@@ -60,6 +60,7 @@ __all__ = [
     "ReconcileReport",
     "ReconciliationService",
     "baseline_at",
+    "unbooked_symbols",
     "broker_quantities",
     "find_mismatches",
     "notifier_sink",
@@ -169,7 +170,7 @@ def baseline_at(session: Session, account_id: uuid.UUID, symbol: str, at: dateti
     )
 
 
-def _unbooked(
+def unbooked_symbols(
     session: Session, orders: Iterable[BrokerOrder], hat_orders: Iterable[HatOrder]
 ) -> set[str]:
     """The symbols of the book's orders whose fills HAT's record and the book disagree on: one of
@@ -395,7 +396,7 @@ class ReconciliationService:
             quantities,
             positions,
             read_at,
-            _unbooked(session, orders, hat_orders),
+            unbooked_symbols(session, orders, hat_orders),
         )
         session.commit()
 

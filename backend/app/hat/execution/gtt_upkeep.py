@@ -42,6 +42,7 @@ from .protect import (
     ALERT_GTT_MISSING,
     ALERT_GTT_SWAP_FAILED,
     ALERT_GTT_UNVERIFIED,
+    ALERT_STOP_NOT_PLACED,
     CLOSED,
     EVENT_GTT_REFRESHED,
     EXIT_WORKING,
@@ -50,6 +51,7 @@ from .protect import (
     PROTECTED,
     REPLACED,
     SWAPPED,
+    UNSEEN_UNSETTLED,
     UNVERIFIED,
     VERIFIED,
     StopDesk,
@@ -99,6 +101,11 @@ class GttUpkeep:
             return CLOSED
         if self._desk.exit_working(session, position.id):
             return EXIT_WORKING  # the sale comes first; the job tries the swap again
+        if self._desk.unseen_orders(session, position.id, (), now):
+            # An order of an earlier session may have sold the shares: until the fill sync or the
+            # owner settles it a new stop could sell the owner's. Told, nothing placed.
+            self._desk.alert(ALERT_STOP_NOT_PLACED, target, now, UNSEEN_UNSETTLED)
+            return FAILED
         has_gtt = self._has_live_gtt(session, position.id)
         if not has_gtt:
             self._desk.settled_stops(session, target, STOP_GTT)
@@ -239,6 +246,11 @@ class GttUpkeep:
         if pending_actions(session, position, trade_date_of(now)):
             # A GTT placed at the old-scale stop would rest above the price: told, nothing done.
             self._desk.alert(ALERT_GTT_UNVERIFIED, target, now, "corporate_action_pending")
+            return UNVERIFIED
+        if self._desk.unseen_orders(session, position.id, (), now):
+            # An order of an earlier session may have sold the shares: until the fill sync or the
+            # owner settles it a new stop could sell the owner's. Told, nothing placed.
+            self._desk.alert(ALERT_STOP_NOT_PLACED, target, now, UNSEEN_UNSETTLED)
             return UNVERIFIED
         tick = self._desk.tick(session, position)
         goal = broker_trigger(Decimal(position.current_stop), tick)

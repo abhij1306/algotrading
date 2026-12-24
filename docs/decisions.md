@@ -828,7 +828,8 @@ rules they produce are in `invariants.md`; the numbers live in the code and the 
 - **Lost earlier-session sales (Q12).** Reconciliation records the owner's own shares per symbol
   (the holding baseline) and the settle nets them out, so HAT never sells the owner's shares;
   the owner books the missing fill from the contract note (`admin resolve-sale`), since no
-  broker read gives an earlier session's trades.
+  broker read gives an earlier session's trades. A sale or day stop whose end HAT missed while it
+  was down is settled the same way.
 - **No dormant real mode (Q9).** Confirm or auto for a sleeve that is not Live is refused; the
   owner asks again after promotion, so a promotion never turns on real orders by itself.
 - **A strategy holds no mode (Q10).** The mode is the bot's alone (its record's `execution_mode`, by
@@ -851,7 +852,9 @@ rules they produce are in `invariants.md`; the numbers live in the code and the 
   without the kill ever tripping. A drawdown kill re-armed while still past its threshold trips
   again at the next point.
 - **A late fill after `/flatten` is sold (Q13).** The follow-up sale goes under the original
-  confirmation: the owner asked for no exposure, and the shares are protected meanwhile.
+  confirmation: the owner asked for no exposure, and the shares are protected meanwhile. The same
+  holds for shares another sale of the position held when the flatten ran; it ends with the
+  session, since an order the next day needs a fresh confirmation.
 
 - **Equity is the available cash plus the holdings at market (Q1, owner 2026-10-25).** Read at
   the evening allocate from the broker's funds (Fyers "Available Balance", Kite `net`), its

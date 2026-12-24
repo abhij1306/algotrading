@@ -54,7 +54,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -105,6 +105,7 @@ from .stop_plans import (
     ProtectPlan,
     ProtectStep,
     broker_trigger,
+    day_order_unseen,
     lost,
     protect_plan,
     raise_only,
@@ -150,6 +151,7 @@ NO_TICK = "no_tick"  # the instrument's tick is unknown: a GTT has no limit pric
 # a lost stop found in the book with shares sold: the fill sync records its fills
 CODE_AWAITING_FILLS = "awaiting_fills"
 CODE_AWAITING_ABSENCE = "awaiting_second_read"
+UNSEEN_UNSETTLED = "earlier_order_unsettled"  # alert code: no stop until its end is known
 
 ALERT_STOP_NOT_PLACED = "stop.not_placed"
 ALERT_EXIT_NOT_PLACED = "exit.not_placed"
@@ -347,6 +349,24 @@ class StopDesk:
                 .order_by(HatOrder.tag)
             )
         )
+
+    @staticmethod
+    def unseen_orders(
+        session: Session, position_id: uuid.UUID, shown: Collection[str], now: datetime
+    ) -> list[HatOrder]:
+        """The position's sales and day stops of an earlier session that ended unseen
+        (`day_order_unseen` against the order ids `shown`)."""
+        rows = session.scalars(
+            select(HatOrder)
+            .where(
+                HatOrder.position_id == position_id,
+                HatOrder.is_virtual.is_(False),
+                HatOrder.purpose.in_((*EXIT_SALES, STOP_DAY)),
+                HatOrder.status.in_(LIVE),
+            )
+            .order_by(HatOrder.tag)
+        )
+        return [row for row in rows if day_order_unseen(row, shown, now)]
 
     @staticmethod
     def exit_working(

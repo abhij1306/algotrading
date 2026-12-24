@@ -13,6 +13,7 @@ from app.hat.execution.stop_plans import (
     ProtectStep,
     VerifyStep,
     broker_trigger,
+    day_order_unseen,
     gtt_child,
     protect_plan,
     raise_only,
@@ -103,6 +104,23 @@ def test_retry_due(rejected_ago: timedelta | None, due: bool) -> None:
 
 
 GTT_50 = stop("stop_gtt", qty=50, price=D("990.10"), trigger_price=D("1000.10"))
+
+
+@pytest.mark.parametrize(
+    ("row", "unseen"),
+    [
+        (stop(placed_at=NOW - timedelta(days=1)), True),  # yesterday's day stop, not in the book
+        (stop("exit_full", placed_at=NOW - timedelta(days=1)), True),  # and a sale
+        (stop("exit_full", "partially_filled", placed_at=NOW - timedelta(days=1)), True),
+        (stop(), False),  # today's may still rest
+        (stop(placed_at=NOW - timedelta(days=1), broker_order_id="SHOWN"), False),  # the sync's
+        (stop("stop_gtt", placed_at=NOW - timedelta(days=1)), False),  # a GTT outlives its day
+        (stop("exit_full", "unconfirmed", placed_at=NOW - timedelta(days=1)), False),  # lost
+        (stop("exit_full", "filled", broker_order_id="B-1", placed_at=NOW - timedelta(1)), False),
+    ],
+)
+def test_day_order_unseen(row: HatOrder, unseen: bool) -> None:
+    assert day_order_unseen(row, {"SHOWN"}, NOW) is unseen
 
 
 def sale(**kw: object) -> BrokerOrder:

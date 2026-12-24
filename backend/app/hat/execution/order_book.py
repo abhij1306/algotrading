@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -34,13 +34,14 @@ from sqlalchemy.sql.expression import Exists
 from ..clock import Clock
 from ..engine import entries, journal, lifecycle, live_trades
 from ..events import record
-from ..models import HatEvent, HatOrder, HatPosition, HatSignal
+from ..models import HatEvent, HatFill, HatOrder, HatPosition, HatSignal
 from ..time import day_bounds, trade_date_of, utc_now
 from .broker import CODE_OK, BrokerGtt, BrokerOrder, HatBroker, Side
 from .tags import is_hat_tag
 
 __all__ = [
     "ENTRY",
+    "DAY_ORDER_ENDED",
     "EVENT_ORDER_CANCELLED",
     "EVENT_ORDER_REJECTED",
     "EXIT_SALES",
@@ -50,7 +51,9 @@ __all__ = [
     "TagBook",
     "adopt_broker_order",
     "adopt_gtt",
+    "booked_qty",
     "end_lost_order",
+    "end_unseen_order",
     "find_gtt",
     "mark_resend",
     "order_event",
@@ -77,6 +80,7 @@ _ENTRY_ENDINGS = {"cancelled", "expired", "rejected"}
 TERMINAL_STATUSES = frozenset({"filled", *_ENTRY_ENDINGS})
 EXIT_SALES = ("exit_partial", "exit_full", "flatten")
 MAX_SALE_REJECTIONS = 2  # the original and one retry (HAT-OPS-032)
+DAY_ORDER_ENDED = "day_order_ended"  # why a day stop of an earlier session no longer rests
 # The reason a signal ends Rejected when its entry is first found already ended, unfilled.
 ENTRY_NOT_FILLED = "entry_not_filled"
 
@@ -237,6 +241,31 @@ def _sale_not_sold(
 def _fire_again(session: Session, row: HatOrder) -> None:
     if row.rule_ids and row.position_id is not None:
         live_trades.unmark_fired(session, row.position_id, row.rule_ids)
+
+
+def booked_qty(session: Session, order_ids: Collection[uuid.UUID]) -> dict[uuid.UUID, int]:
+    """The shares of the fills booked for each of the orders (absent: none)."""
+    rows = session.execute(
+        select(HatFill.order_id, func.sum(HatFill.qty))
+        .where(HatFill.order_id.in_(order_ids))
+        .group_by(HatFill.order_id)
+    )
+    return {order_id: int(qty) for order_id, qty in rows}
+
+
+def end_unseen_order(
+    session: Session, row: HatOrder, booked: int, bot_id: uuid.UUID | None, now: datetime
+) -> None:
+    """A day stop or sale of an earlier session that ended unseen without selling more than the
+    `booked` shares (no commit): `expired`. A stop records `order.cancelled`; a sale is one the
+    broker took and ended short, as `_sale_not_sold`."""
+    row.status = "expired"
+    if row.purpose not in EXIT_SALES:
+        order_event(session, row, bot_id, EVENT_ORDER_CANCELLED, now, reason=DAY_ORDER_ENDED)
+        return
+    order_event(session, row, bot_id, EVENT_ORDER_REJECTED, now, code="expired")
+    if row.purpose != "exit_partial" or booked == 0:
+        _fire_again(session, row)
 
 
 def end_lost_order(session: Session, row: HatOrder) -> None:

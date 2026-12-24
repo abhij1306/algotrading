@@ -44,6 +44,7 @@ from app.hat.execution.manage import (
     SaleStep,
     earlier_sale_verdict,
     sale_gate,
+    split_unknown,
 )
 from app.hat.execution.modes import (
     Gates,
@@ -421,6 +422,15 @@ def test_onboarding_status_keeps_the_status_through_an_outage(
 )
 def test_earlier_sale_verdict(qty_open: int, held: int, row_qty: int, verdict: str) -> None:
     assert earlier_sale_verdict(qty_open, held, row_qty) == verdict
+
+
+@pytest.mark.parametrize(
+    ("ours", "unknown"),
+    [(200, False), (250, False), (100, True), (199, True), (1, True), (0, False), (-20, False)],
+)
+def test_split_unknown(ours: int, unknown: bool) -> None:
+    """Two positions of 100: whose shares went is open only when some, not all, are missing."""
+    assert split_unknown(ours, 100, 100) is unknown
 
 
 FLOOR = Decimal("240.15")

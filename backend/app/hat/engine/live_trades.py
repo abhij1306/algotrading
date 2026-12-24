@@ -16,7 +16,8 @@ are sent by `execution/manage.py`.
   the remainder; a late fill of it adds to the position, is protected like any entry fill and
   fires again the rules of the sale that emptied it; `close_if_emptied` closes the position once
   the broker shows the entry ended (F2). A flatten fires no rules: a late fill of a position a
-  `/flatten` emptied is `flatten_owed`, and the manager sells it under that flatten (Q13). The
+  `/flatten` emptied is `flatten_owed`, and the manager sells it under that flatten (Q13), as it
+  does the shares a flatten of the day could not sell at once (`flatten_requested`). The
   first fill of a broker stop is the stop triggering:
   its `order.filled` carries `exit_triggered` and stands for the exit order placed (ExitPending),
   as does any fill that empties a position no full exit order was placed for.
@@ -46,9 +47,10 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..events import record, recorded_for
 from ..ids import uuid7
 from ..models import HatEvent, HatFill, HatOrder, HatPosition, HatSignal
-from ..time import as_utc, trade_date_of
+from ..time import as_utc, day_bounds, trade_date_of
 from . import exits, journal, lifecycle
 from .botlock import lock_bot
 from .owner import OwnerCommand
@@ -73,7 +75,10 @@ __all__ = [
     "apply_exit_fill",
     "close_if_emptied",
     "entry_working",
+    "EVENT_FLATTEN_REQUESTED",
     "flatten_owed",
+    "flatten_requested",
+    "request_flatten",
     "evaluate_real_position",
     "mark_fired",
     "unmark_fired",
@@ -85,6 +90,7 @@ logger = logging.getLogger(__name__)
 
 ENTRY = "entry"
 EXIT_PURPOSES = ("exit_partial", "exit_full", "flatten")
+EVENT_FLATTEN_REQUESTED = "position.flatten_requested"
 _PRICE_PLACES = Decimal("0.0001")
 _ZERO = Decimal(0)
 
@@ -392,6 +398,42 @@ def flatten_owed(session: Session, position: HatPosition) -> bool:
     return later_entry is not None
 
 
+def request_flatten(session: Session, position: HatPosition, now: datetime) -> None:
+    """Record that a confirmed `/flatten` asks for the whole position (no commit), so what it
+    could not sell at once is still sold (`flatten_requested`)."""
+    record(
+        session,
+        aggregate_type="position",
+        aggregate_id=position.id,
+        event_type=EVENT_FLATTEN_REQUESTED,
+        actor="engine",
+        payload={"qty": position.qty_open},
+        correlation_id=position.signal_id,
+        bot_id=position.bot_id,
+        occurred_at=now,
+    )
+
+
+def flatten_requested(session: Session, position: HatPosition, now: datetime) -> bool:
+    """The open real position was in a `/flatten` confirmed on this trade date and still holds
+    shares: they are owed that flatten's sale. Read from the stored event, so a restart keeps it;
+    an earlier date's flatten is not carried over (the owner sends it again)."""
+    if position.is_virtual or position.closed_at is not None or position.qty_open <= 0:
+        return False
+    day = trade_date_of(now)
+    found = session.scalar(
+        select(HatEvent.id)
+        .where(
+            recorded_for(day),
+            HatEvent.aggregate_id == position.id,
+            HatEvent.event_type == EVENT_FLATTEN_REQUESTED,
+            HatEvent.occurred_at >= day_bounds(day)[0],
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 def close_if_emptied(session: Session, position_id: uuid.UUID, now: datetime) -> HatPosition | None:
     """Close a real position its sales emptied while its entry still worked, once the entry has
     ended at the broker (or its trade date passed): `position.closed` and the trade result at
@@ -424,6 +466,18 @@ def close_if_emptied(session: Session, position_id: uuid.UUID, now: datetime) ->
     return position
 
 
+def _settled_from_holdings(session: Session, order: HatOrder) -> bool:
+    """The order was settled from the broker's holdings (`position.qty_corrected` names its tag),
+    so its fill is the owner's to book."""
+    payloads = session.scalars(
+        select(HatEvent.payload).where(
+            HatEvent.aggregate_id == order.position_id,
+            HatEvent.event_type == "position.qty_corrected",
+        )
+    )
+    return any(order.tag in ((payload or {}).get("tags") or ()) for payload in payloads)
+
+
 def resolve_sale(
     session: Session,
     tag: str,
@@ -431,7 +485,9 @@ def resolve_sale(
     note: str,
     command: OwnerCommand,
 ) -> HatPosition:
-    """The owner books the fill of a lost sale of an earlier session (Q12), from the contract note:
+    """The owner books the fill of a sale of an earlier session HAT never saw end (Q12), from the
+    contract note: one whose answer was lost, or a sale or day stop the broker took whose end no
+    book showed (HAT was down).
     `sale` is its quantity, price and trade time, `note` the contract note's number (the fill's
     trade id, `contract:<note>`). A sale settled from the broker's holdings keeps the open quantity
     the settle corrected; one still unsure (no holding baseline was known, so nothing was corrected)
@@ -443,10 +499,10 @@ def resolve_sale(
     gets its result rewritten. Recorded as the owner's (`actor = user`, the allowlisted chat, `via =
     cli`). Outside market hours, under the bot's lock. Refused, writing nothing: inside a session
     (`market_hours`), a tag that is no real sale (`sale_unknown`), a sale neither settled from the
-    holdings nor lost in an earlier session (`sale_not_settled`: its fills come from the broker's
-    trade book), a quantity beyond the sale's with what is already booked (`qty_exceeds_sale`), a
-    time outside the sale's send and now (`time_outside_sale`), and an invalid fill, negative fees
-    or empty note (`invalid_fill`)."""
+    holdings nor left unseen in an earlier session (`sale_not_settled`: its fills come from the
+    broker's trade book), a quantity beyond the sale's with what is already booked
+    (`qty_exceeds_sale`), a time outside the sale's send and now (`time_outside_sale`), and an
+    invalid fill, negative fees or empty note (`invalid_fill`)."""
     if command.in_session:
         raise TradeError("market_hours")
     if sale.qty != 0:
@@ -458,14 +514,18 @@ def resolve_sale(
     if order_id is None:
         raise TradeError("sale_unknown")
     order, signal = _locked_order(session, order_id)
-    if order.purpose not in EXIT_PURPOSES or order.position_id is None:
+    if order.purpose not in (*EXIT_PURPOSES, "stop_day") or order.position_id is None:
         raise TradeError("sale_unknown")
-    if order.broker_order_id is not None or order.placed_at is None:
+    if order.placed_at is None:
         raise TradeError("sale_not_settled")
     # still unsure: the settle found no holding baseline, so the open quantity was not corrected
-    unsure = order.status in ("pending", "unconfirmed")
+    taken = order.broker_order_id is not None
+    unsure = order.status in (
+        ("placed", "partially_filled") if taken else ("pending", "unconfirmed")
+    )
     earlier = trade_date_of(as_utc(order.placed_at)) < command.trade_date
-    if not (order.status == "filled" or (unsure and earlier)):
+    settled = order.status == "filled" and (not taken or _settled_from_holdings(session, order))
+    if not (settled or (unsure and earlier)):
         raise TradeError("sale_not_settled")
     if sale.qty == 0 and not unsure:
         raise TradeError("invalid_fill")
@@ -481,7 +541,7 @@ def resolve_sale(
     session.refresh(position)
     if sale.qty == 0:
         order.status = "expired"
-        if order.rule_ids:
+        if order.rule_ids and not (order.purpose == "exit_partial" and booked):
             unmark_fired(session, position.id, order.rule_ids)
         payload = {"chat_id": command.chat_id, "via": "cli", "contract_note": note.strip()}
         journal.record(
