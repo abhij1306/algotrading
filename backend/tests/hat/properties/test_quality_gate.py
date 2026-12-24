@@ -1,6 +1,7 @@
 """PBT quality_gate.*: the nightly quality gate's pure checks (coverage, big moves, index
 snapshot)."""
 
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 
 from hypothesis import example, given, settings
@@ -9,6 +10,7 @@ from hypothesis import strategies as st
 from app.hat.data.quality import (
     big_moves_check,
     coverage_check,
+    coverage_percent,
     index_snapshot_check,
 )
 
@@ -24,6 +26,21 @@ def test_coverage_threshold(universe: int, stored: int) -> None:
     never passes."""
     expected = universe >= 1 and Fraction(stored, universe) >= Fraction(99, 100)
     assert coverage_check(universe, stored).passed == expected
+
+
+@given(minutes=st.integers(1, 600))
+@example(minutes=70)
+@example(minutes=179)
+@example(minutes=180)
+@example(minutes=375)
+def test_short_session_coverage(minutes: int) -> None:
+    """A session under three hours (Muhurat, about one) needs 97% coverage, any other 99%, and
+    a day whose hours were not recorded 99%."""
+    start = datetime(2026, 11, 8, 8, 50, tzinfo=UTC)
+    assert coverage_percent(start, start + timedelta(minutes=minutes)) == (
+        97 if minutes < 180 else 99
+    )
+    assert coverage_percent(None, None) == 99
 
 
 @settings(max_examples=60)

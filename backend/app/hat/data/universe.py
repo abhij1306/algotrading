@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..configs.records import BROKER_FYERS
@@ -32,9 +33,12 @@ class Member:
     broker_symbol: str | None = None
 
 
-def active_members(session: Session, *, with_broker_symbol: bool = False) -> list[Member]:
+def active_members(
+    session: Session, *, with_broker_symbol: bool = False, listed_by: date | None = None
+) -> list[Member]:
     """The active NSE instruments with series EQ or BE, in a stable order; `JobError` with
-    `CODE_NO_MARKET` when there is no NSE market."""
+    `CODE_NO_MARKET` when there is no NSE market. `listed_by` leaves out a stock listed after
+    that day, which an earlier session cannot hold a bar of."""
     market_id = session.scalar(select(HatMarket.id).where(HatMarket.code == "NSE"))
     if market_id is None:
         raise JobError(CODE_NO_MARKET)
@@ -46,6 +50,9 @@ def active_members(session: Session, *, with_broker_symbol: bool = False) -> lis
             (HatBrokerSymbol.instrument_id == HatInstrument.id)
             & (HatBrokerSymbol.broker == BROKER_FYERS),
         )
+    if listed_by is not None:
+        listed = HatInstrument.listed_on
+        query = query.where(or_(listed.is_(None), listed <= listed_by))
     rows = session.execute(
         query.where(
             HatInstrument.market_id == market_id,
