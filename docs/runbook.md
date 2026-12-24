@@ -860,7 +860,8 @@ list-timers hat-watch.timer`, `journalctl --user -u hat-watch`.
   trips the account kill, cancels the working entries and sells every real position; `/arm`
   lifts the kill. A position another sale is working on, or whose sale was refused, is counted
   as not sent yet and tried again every minute until 15:15; what is still open then is alerted
-  (`exit.not_placed`, `flatten_unfinished`) and needs a new `/flatten` the next day. With the
+  (`exit.not_placed`, `flatten_unfinished`), so you can still sell it at Fyers before the close,
+  and needs a new `/flatten` the next day. With the
   market closed it still trips the kill but sells nothing and queues
   nothing: send `/flatten` again in the session.
 - **`exit.close_gap`:** weekly in shadow, `select payload from hat_event where event_type =

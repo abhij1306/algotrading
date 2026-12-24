@@ -120,7 +120,7 @@ touching orders: `.claude/skills/trading-safety/SKILL.md`.
   session and today's order book does not show (HAT was down when it ended) is dead: it neither
   protects the position nor holds back a stop or an exit, and is settled from the holdings the
   same way, from 08:40 on a trading day (shares missing from them count as sold only once the
-  session is open). A market sale left resting unfilled is always told (`sale.unfilled`). A lost
+  session is open); until then no path, the swap and the nightly verify included, places a new stop. A market sale left resting unfilled is always told (`sale.unfilled`). A lost
   entry of an earlier session is never rejected
   on today's book: it ends only when the holdings show no shares beyond HAT's other open
   positions of the symbol; otherwise it stays unsure and the owner is told URGENT

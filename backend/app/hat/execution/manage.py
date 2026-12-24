@@ -111,8 +111,10 @@ from .protect import (
     FAILED,
     REPLACED,
     SWAPPED,
+    UNSEEN_UNSETTLED,
     UNVERIFIED,
     VERIFIED,
+    AlertedToday,
     StopDesk,
 )
 from .reconcile import baseline_at, broker_quantities, unbooked_symbols
@@ -168,7 +170,6 @@ TAG_EXHAUSTED = "tag_exhausted"  # the signal's 36 tags of the sale's purpose ar
 FLATTEN = "flatten"
 FLATTEN_UNFINISHED = "flatten_unfinished"  # alert code: a flatten left shares open at the close
 DAY_STOP_ENDED = "day_stop_ended"  # alert code: a day stop ended while HAT was not reading
-UNSEEN_UNSETTLED = "earlier_order_unsettled"  # alert code: no stop until its end is known
 # The day orders of an earlier session that ended unseen are settled from here on a trading day:
 # by the day's first broker check (`gtt.check`) the broker's holdings count its last session.
 SETTLE_UNSEEN_FROM = time(8, 40)
@@ -211,6 +212,13 @@ def earlier_sale_verdict(qty_open: int, broker_held: int, row_qty: int) -> str:
     if qty_open - broker_held >= row_qty:
         return SOLD
     return UNKNOWN
+
+
+def split_unknown(ours: int, qty_open: int, others: int) -> bool:
+    """Whether the `ours` shares the broker holds for HAT leave open which position's were sold,
+    when HAT counts `qty_open` for one and `others` for its other positions of the symbol: some
+    shares are missing, but not all."""
+    return 0 < ours < qty_open + others
 
 
 def _known_by(row: HatOrder) -> datetime:
@@ -384,6 +392,7 @@ class TradeManager:
         self._baseline_alerted: set[uuid.UUID] = set()
         # lost entries of an earlier session that may hold shares, told once
         self._entry_alerted: set[uuid.UUID] = set()
+        self._alerted = AlertedToday()  # the flattens told unfinished
 
     def use_calendar(self, calendar: SessionCalendar | None) -> None:
         """The trading calendar read again (a refresh, a new year's rows), for the manager and its
@@ -764,7 +773,7 @@ class TradeManager:
             else:
                 lost.append(row)
         session.commit()
-        earlier = self._unseen(session, position.id, (), now)
+        earlier = self._desk.unseen_orders(session, position.id, (), now)
         if not lost and not earlier:
             return SETTLED
         try:
@@ -780,24 +789,6 @@ class TradeManager:
         if stale and not self._settle_earlier(session, position, stale, now):
             return UNREADABLE
         return WAIT if Verdict.WAIT in verdicts else SETTLED
-
-    @staticmethod
-    def _unseen(
-        session: Session, position_id: uuid.UUID, shown: Collection[str], now: datetime
-    ) -> list[HatOrder]:
-        """The position's sales and day stops of an earlier session that ended unseen
-        (`day_order_unseen` against the order ids `shown`)."""
-        rows = session.scalars(
-            select(HatOrder)
-            .where(
-                HatOrder.position_id == position_id,
-                HatOrder.is_virtual.is_(False),
-                HatOrder.purpose.in_((*EXIT_SALES, STOP_DAY)),
-                HatOrder.status.in_(LIVE),
-            )
-            .order_by(HatOrder.tag)
-        )
-        return [row for row in rows if day_order_unseen(row, shown, now)]
 
     def _settle_unseen(
         self, session: Session, account_id: uuid.UUID, shown: Collection[str], now: datetime
@@ -816,12 +807,12 @@ class TradeManager:
         if now.astimezone(IST).time() < SETTLE_UNSEEN_FROM:
             return
         for position in self.open_positions(session, account_id):
-            if not self._unseen(session, position.id, shown, now):
+            if not self._desk.unseen_orders(session, position.id, shown, now):
                 continue
             try:
                 with self._positions.lock(position.id, "settle_unseen"):
                     session.refresh(position)
-                    rows = self._unseen(session, position.id, shown, now)
+                    rows = self._desk.unseen_orders(session, position.id, shown, now)
                     if not rows:
                         continue
                     day = trade_date_of(now)
@@ -927,8 +918,8 @@ class TradeManager:
         if symbol in unbooked_symbols(session, orders, hat_orders):
             logger.warning("trades of %s today not booked: its earlier orders wait", symbol)
             return False
-        total = held.get(symbol, 0) - baseline
-        if 0 < total < position.qty_open + int(others or 0) and self._others_unseen(
+        ours = held.get(symbol, 0) - baseline
+        if split_unknown(ours, position.qty_open, int(others or 0)) and self._others_unseen(
             session, position, account_id, now
         ):
             logger.warning("two positions of %s may have sold: the owner books the sale", symbol)
@@ -1126,8 +1117,8 @@ class TradeManager:
 
     def _not_placed(
         self, signal: HatSignal, position: HatPosition, reason: str, now: datetime
-    ) -> None:
-        self._notifier.alert(
+    ) -> bool:
+        return self._notifier.alert(
             ALERT_EXIT_NOT_PLACED,
             trade_date_of(now),
             {
@@ -1221,6 +1212,9 @@ class TradeManager:
         self._settle_unseen(session, account_id, report.order_ids, now)
         if self._orders_allowed(now):
             self._flatten_again(session, account_id, report.behind, now)
+        elif self.in_session(now):
+            # past the cutoff no sale of HAT's follows: told while the owner can still sell
+            self._alert_unflattened(session, account_id, now, unless_selling=True)
         self._mpp.after_sync(session, report, now, self)
         return report
 
@@ -1406,11 +1400,28 @@ class TradeManager:
             session.commit()
         return ended
 
-    def _alert_unflattened(self, session: Session, account_id: uuid.UUID, now: datetime) -> None:
+    def _alert_unflattened(
+        self,
+        session: Session,
+        account_id: uuid.UUID,
+        now: datetime,
+        *,
+        unless_selling: bool = False,
+    ) -> None:
+        """Tell the owner, once a day for each position (again after a failed delivery), of what
+        today's flatten left open; `unless_selling`: not while a sale of it still works."""
+        day = trade_date_of(now)
         for position in self.open_positions(session, account_id):
             signal = session.get(HatSignal, position.signal_id)
-            if signal is not None and live_trades.flatten_requested(session, position, now):
-                self._not_placed(signal, position, FLATTEN_UNFINISHED, now)
+            if signal is None or not live_trades.flatten_requested(session, position, now):
+                continue
+            if unless_selling and self._desk.exit_working(session, position.id):
+                continue
+            key = (day, ALERT_EXIT_NOT_PLACED, position.id, FLATTEN_UNFINISHED)
+            if self._alerted.first(*key) and not self._not_placed(
+                signal, position, FLATTEN_UNFINISHED, now
+            ):
+                self._alerted.forget(*key)
 
     def _settle_earlier_entry(self, session: Session, row: HatOrder, now: datetime) -> int:
         """An entry of an earlier session whose answer was lost, from the broker's holdings: when

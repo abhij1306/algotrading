@@ -252,10 +252,9 @@ class MarketProtection:
         if self._locked(session, position.instrument_id, now):
             self._alert_locked(row.tag, detail, now)
         elif row.tag not in self._resting_alerted:
-            self._resting_alerted.add(row.tag)
-            self._notifier.alert(
-                ALERT_SALE_UNFILLED, trade_date_of(now), {**detail, "code": SALE_RESTING}
-            )
+            told = {**detail, "code": SALE_RESTING}
+            if self._notifier.alert(ALERT_SALE_UNFILLED, trade_date_of(now), told):
+                self._resting_alerted.add(row.tag)  # one not delivered is told at the next sync
 
     def _cancel_resting(
         self,
@@ -308,10 +307,9 @@ class MarketProtection:
         """`sale.unfilled` (code `lower_circuit_locked`), once per sale."""
         if key in self._locked_alerted:
             return
-        self._locked_alerted.add(key)
-        self._notifier.alert(
-            ALERT_SALE_UNFILLED, trade_date_of(now), {**detail, "code": LOWER_CIRCUIT_LOCKED}
-        )
+        told = {**detail, "code": LOWER_CIRCUIT_LOCKED}
+        if self._notifier.alert(ALERT_SALE_UNFILLED, trade_date_of(now), told):
+            self._locked_alerted.add(key)
 
     def _page_missed(self, misses: int, detail: dict[str, str], now: datetime) -> None:
         """Page the owner (URGENT `sale.unfilled`, code `sale_resting`) at the `page_after`th
