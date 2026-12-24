@@ -833,7 +833,8 @@ list-timers hat-watch.timer`, `journalctl --user -u hat-watch`.
 - **`sale.unfilled`:** check the book and band; decide on a sale at Fyers. `sale_resting`: the
   market sale rests unfilled and nothing else sells those shares while it does (with
   `HAT_MPP_RESEND` off HAT leaves it; `/flatten` waits for it too): cancel it at Fyers to have
-  HAT sell again, or change it there.
+  HAT sell again, or change it there. `lower_circuit_locked`: leave it, since it keeps its place
+  in the queue for a buyer.
   **`sale.settled_from_holdings`:** those shares' price is missing from P&L. Outside market
   hours, book it from the contract note: `$ADMIN resolve-sale --tag <sale tag> --qty <n> --price
   <p> --at <trade time> --note <contract note no.> [--fees <rs>]`; an emptied position then

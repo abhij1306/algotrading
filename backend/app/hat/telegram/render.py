@@ -187,8 +187,9 @@ ACTIONS: Mapping[str, str] = {
     "before 15:15.",
     "exits.view_failed": "Only the broker stop protects this position: read the log; decide on "
     "/flatten.",
-    "sale.unfilled": "Check the book and band; a sale left resting holds the shares: change or "
-    "cancel it at Fyers.",
+    "sale.unfilled": "Check the book and band. `sale_resting`: the resting sale holds the "
+    "shares, change or cancel it at Fyers; `lower_circuit_locked`: leave it, it keeps its place in "
+    "the queue.",
     "sale.settled_from_holdings": "Book the sale from the contract note with resolve-sale.",
     "position.series_changed": "Exits continue under the new symbol; `unmapped`: decide "
     "whether to sell at Fyers.",
