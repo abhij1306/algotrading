@@ -84,7 +84,7 @@ from ..clock import SYSTEM_CLOCK, Clock
 from ..data.instrument_names import instrument_symbols
 from ..engine import live_trades
 from ..engine.positions import TradeError
-from ..events import record
+from ..events import record, recorded_for
 from ..models import HatEvent, HatFill, HatOrder, HatPosition, HatSignal
 from ..notify import LogNotifier, Notifier
 from ..time import trade_date_of
@@ -381,7 +381,7 @@ class FillSync:
             found = sync.book.for_row(row) if row.purpose != ENTRY else None
             if found is not None and found.filled_qty > 0:
                 sold[row.id] += found.filled_qty
-        children = self._gtt_children(
+        children = self._ended_children(session, sync) | self._gtt_children(
             session, sync.orders, self._working_gtts(session, sync.account_id)
         )
         for order in sync.orders:
@@ -446,7 +446,9 @@ class FillSync:
             if row is not None:
                 self._apply(session, row, trade, sync)
         gtts = self._working_gtts(session, sync.account_id)
-        children = self._gtt_children(session, sync.orders, gtts)
+        children = self._ended_children(session, sync) | self._gtt_children(
+            session, sync.orders, gtts
+        )
         for trade in sync.trades:
             # an untagged trade is a GTT's only through its order (`gtt_child`): the owner's own
             # sale on the symbol is not HAT's
@@ -454,6 +456,28 @@ class FillSync:
             gtt = gtt or children.get(trade.order_id)
             if gtt is not None and trade.side is Side.SELL:
                 self._apply_gtt_trade(session, gtt, trade, sync)
+
+    @staticmethod
+    def _ended_children(session: Session, sync: _SyncPass) -> dict[str, HatOrder]:
+        """The book's orders that were a GTT's sale and ended short, by broker order id: the GTT
+        ended with it (`_gtt_unfilled`, whose event names the order), so it is no working GTT, but
+        trades of that sale the trade book shows only later are still its fills."""
+        sold = [order.order_id for order in sync.orders if order.filled_qty > 0]
+        if not sold:
+            return {}
+        order_id = HatEvent.payload[TRIGGER_ORDER].as_string()
+        rows = session.execute(
+            select(order_id, HatOrder)
+            .join(HatOrder, HatOrder.id == HatEvent.aggregate_id)
+            .where(
+                recorded_for(trade_date_of(sync.now)),
+                HatEvent.event_type == "order.cancelled",
+                order_id.in_(sold),
+                HatOrder.broker_account_id == sync.account_id,
+                HatOrder.purpose == STOP_GTT,
+            )
+        )
+        return dict(rows.all())
 
     def _gtt_children(
         self, session: Session, orders: Iterable[BrokerOrder], gtts: _WorkingGtts

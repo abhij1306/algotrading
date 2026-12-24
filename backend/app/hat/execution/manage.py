@@ -115,9 +115,9 @@ from .protect import (
     VERIFIED,
     StopDesk,
 )
-from .reconcile import baseline_at, broker_quantities
+from .reconcile import baseline_at, broker_quantities, unbooked_symbols
 from .series import ALERT_SERIES_CHANGED, broker_symbol, series_changed
-from .stop_plans import LIVE, STOP_DAY, UNSURE, day_order_unseen, lost, stops_cover
+from .stop_plans import LIVE, STOP_DAY, UNSURE, WORKING, day_order_unseen, lost, stops_cover
 from .submit import (
     OrderRefusedError,
     OrderRequest,
@@ -888,10 +888,13 @@ class TradeManager:
         held are the holdings plus today's net CNC position (`broker_quantities`, as reconciliation
         reads them), so another position bought today counts on both sides. Runs under the bot's
         lock, as fills do, on the position re-read. False, with nothing changed, when the holdings
-        or positions cannot be read or no baseline is known; None, with nothing changed, when
-        `only_unsold` and the orders did sell or it is unsure."""
+        or positions cannot be read, no baseline is known, a trade of the symbol today is not in
+        HAT's fills (its shares would be counted twice), or shares are missing and another
+        position of the symbol has such an order too (either may have sold them);
+        None, with nothing changed, when `only_unsold` and the orders did sell or it is unsure."""
         try:
             held = broker_quantities(self._broker.positions(), self._broker.holdings())
+            orders = list(self._broker.orders())  # after them, so it shows every sale they count
         except BrokerUnavailableError:
             logger.warning("holdings unreadable: lost sales of an earlier session wait")
             return False
@@ -919,6 +922,17 @@ class TradeManager:
             self._baseline_unknown(position, rows, now)
             return False
         own = max(0, held.get(symbol, 0) - int(others or 0) - baseline)
+        tags = {order.tag for order in orders if order.tag}
+        hat_orders = session.scalars(select(HatOrder).where(HatOrder.tag.in_(tags))).all()
+        if symbol in unbooked_symbols(session, orders, hat_orders):
+            logger.warning("trades of %s today not booked: its earlier orders wait", symbol)
+            return False
+        total = held.get(symbol, 0) - baseline
+        if 0 < total < position.qty_open + int(others or 0) and self._others_unseen(
+            session, position, account_id, now
+        ):
+            logger.warning("two positions of %s may have sold: the owner books the sale", symbol)
+            return False
         booked = booked_qty(session, [row.id for row in rows])
         unbooked = sum(row.qty - booked.get(row.id, 0) for row in rows)
         verdict = earlier_sale_verdict(position.qty_open, own, unbooked)
@@ -971,6 +985,28 @@ class TradeManager:
             },
         )
         return True
+
+    def _others_unseen(
+        self, session: Session, position: HatPosition, account_id: uuid.UUID | None, now: datetime
+    ) -> bool:
+        """Another open position of the instrument has a sale or day stop of an earlier session
+        whose end HAT never saw."""
+        found = session.scalar(
+            select(HatOrder.id)
+            .join(HatPosition, HatPosition.id == HatOrder.position_id)
+            .where(
+                HatPosition.id != position.id,
+                HatPosition.instrument_id == position.instrument_id,
+                HatPosition.bot_id.in_(self._bots(session, account_id)),
+                HatPosition.is_virtual.is_(False),
+                HatPosition.closed_at.is_(None),
+                HatOrder.purpose.in_((*EXIT_SALES, STOP_DAY)),
+                HatOrder.status.in_(WORKING),
+                HatOrder.placed_at < day_bounds(trade_date_of(now))[0],
+            )
+            .limit(1)
+        )
+        return found is not None
 
     def _baseline_unknown(self, position: HatPosition, rows: list[HatOrder], now: datetime) -> None:
         """No holding baseline recorded by the lost sales' send (Q12): the shares held cannot be

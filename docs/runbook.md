@@ -811,8 +811,9 @@ list-timers hat-watch.timer`, `journalctl --user -u hat-watch`.
   position and reason; `gtt.missing` with `day_stop_ended` means the intraday stop ended while HAT
   was not reading the book, and a new stop was asked for. `stop.not_placed` with
   `earlier_order_unsettled` means the position has no stop: the holdings could not be read, or
-  HAT cannot tell its shares from yours (see `sale.settled_from_holdings`), or a corporate action
-  waits. `stop.not_placed` and `stop.not_moved` come once a day per
+  HAT cannot tell its shares from yours (see `sale.settled_from_holdings`), a trade of the symbol
+  today is not in HAT's fills, two positions of the symbol may each have sold (book the sale from
+  the contract note with `resolve-sale`), or a corporate action waits. `stop.not_placed` and `stop.not_moved` come once a day per
   position and reason while each sync keeps trying. **`stop.would_move_down`:** the position's
   stop is below its resting broker stop, which only rises, so the broker stop stays where it is
   (still protective); the stored stop or tick is wrong: a bug to report.

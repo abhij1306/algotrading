@@ -13,7 +13,7 @@ from hat.fakes.broker import FakeBroker
 from sqlalchemy import Connection, select, text
 from sqlalchemy.orm import Session
 
-from app.hat.engine.live_trades import BrokerFill, resolve_sale
+from app.hat.engine.live_trades import BrokerFill, request_flatten, resolve_sale
 from app.hat.engine.owner import OwnerCommand
 from app.hat.execution.entry_cancel import EntryCancel
 from app.hat.execution.fills import FillSync
@@ -380,5 +380,86 @@ def test_execution__a_flatten_sells_what_another_sale_left(conn: Connection) -> 
         trade |= {"symbol": "NSE:TCS-EQ", "side": -1, "tradePrice": 105}
         rig.fake.tradebook = [trade]
         rig.at = _at(11, 2)
+        rig.sync(session)
+        assert rig.orders(session)["flatten"] == ("placed", 67)
+
+
+def test_execution__an_earlier_order_waits_for_todays_unbooked_sale(conn: Connection) -> None:
+    """Yesterday's dead day stop while today's sale is filled but not in the trade book: shares it
+    sold are not taken as the stop's, or they would be counted twice."""
+    rig = _Held(conn, _at(10, 5, NEXT_DAY))
+    rig.order("stop_day", "S-1")
+    rig.owner_holds(0)
+    rig.holdings(67)
+    owners = _sale_row("", 2, 33, 33) | {"orderTag": ""}  # a sale HAT has no fill for
+    rig.fake.orders = [owners]
+    with session_on(conn) as session:
+        rig.sync(session)
+        position = session.get(HatPosition, rig.position)
+        assert position is not None
+        assert (position.qty_open, rig.orders(session)["stop_day"][0]) == (100, "placed")
+
+
+def test_execution__two_positions_that_may_have_sold_are_left_to_the_owner(
+    conn: Connection,
+) -> None:
+    rig = _Held(conn, _at(9, 30, NEXT_DAY))
+    rig.order("stop_day", "S-1")
+    rig.owner_holds(0)
+    rig.holdings(100)  # of 200: one of the two stops sold
+    first = rig.position
+    rig.signal = b.signal(conn, rig.w, state="Open", qty=100, playbook="breakout")
+    rig.position = b.position(conn, rig.w, rig.signal, is_virtual=False, qty_open=100)
+    rig.order("stop_day", "S-2")
+    with session_on(conn) as session:
+        rig.sync(session)
+        for position_id in (first, rig.position):
+            position = session.get(HatPosition, position_id)
+            assert position is not None
+            assert position.qty_open == 100
+        codes = [code for code, _ in rig.alerts()]
+        assert codes.count("stop.not_placed") == 2
+        assert not any(name.startswith("place") for name, _ in rig.fake.calls)
+
+
+def test_execution__late_trades_of_a_gtt_sale_that_ended_short_are_booked(
+    conn: Connection,
+) -> None:
+    """A triggered GTT's sale sells 33 and ends, its trades lagging: the GTT ends with it, a
+    flatten waits, and once the trades show it sells the 67 left."""
+    rig = _Held(conn, _at(11, 0))
+    tag = encode_tag(rig.signal, "stop_gtt", 0)  # type: ignore[arg-type]
+    b.order(
+        conn,
+        rig.w,
+        rig.signal,
+        is_virtual=False,
+        status="placed",
+        placed_at=_at(10, 1),
+        purpose="stop_gtt",
+        side="sell",
+        order_type="SL",
+        price=Decimal("94.05"),
+        trigger_price=Decimal(95),
+        qty=100,
+        broker_order_id="G-1",
+        position_id=rig.position,
+        tag=tag,
+    )
+    child = {**_sale_row("", 1, 100, 33), "orderTag": "", "type": 1, "limitPrice": 94.05}
+    rig.fake.orders = [child]
+    with session_on(conn) as session:
+        position = session.get(HatPosition, rig.position)
+        assert position is not None
+        request_flatten(session, position, rig.at)
+        session.commit()
+        for minute in (1, 2):
+            rig.at = _at(11, minute)
+            rig.sync(session)
+            assert "flatten" not in rig.orders(session)
+        trade = {"tradeNumber": "T-1", "orderNumber": "X-1", "orderTag": "", "tradedQty": 33}
+        rig.fake.tradebook = [trade | {"symbol": "NSE:TCS-EQ", "side": -1, "tradePrice": 94.05}]
+        rig.fake.orders = [child]
+        rig.at = _at(11, 3)
         rig.sync(session)
         assert rig.orders(session)["flatten"] == ("placed", 67)
